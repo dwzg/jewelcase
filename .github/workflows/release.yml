@@ -24,8 +24,13 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
 
+      # The GNU host builds without Visual Studio (and is what releases are tested with);
+      # the runner's MinGW provides the dlltool it needs for linking.
       - name: Install the Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: |
+          rustup set default-host x86_64-pc-windows-gnu
+          rustup toolchain install
+          rustc -vV
 
       - uses: Swatinem/rust-cache@v2
 

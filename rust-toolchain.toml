@@ -1,4 +1,5 @@
-# The GNU toolchain builds without Visual Studio; setup.ps1 installs the linker tools.
+# Any recent stable Rust works. The GNU host (x86_64-pc-windows-gnu) builds without
+# Visual Studio; setup.ps1 and the CI workflows select it and provide the linker tools.
 [toolchain]
-channel = "stable-x86_64-pc-windows-gnu"
+channel = "stable"
 components = ["rustfmt", "clippy"]

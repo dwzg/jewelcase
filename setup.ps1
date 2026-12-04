@@ -23,6 +23,8 @@ if (-not (Get-ChildItem $packages -Directory -Filter 'gchudov.CUETools*' -ErrorA
 $cargoBin = "$env:USERPROFILE\.cargo\bin"
 if (-not (Test-Path "$cargoBin\rustup.exe")) {
     Install-WithWinget 'Rustlang.Rustup'
+    # Build with the GNU host, which does not need Visual Studio.
+    & "$cargoBin\rustup.exe" set default-host x86_64-pc-windows-gnu
 }
 
 # MinGW-w64: provides dlltool, which the GNU Rust toolchain needs for linking.
@@ -33,7 +35,7 @@ if (-not $mingw) {
 }
 $env:PATH = "$cargoBin;$($mingw.FullName)\mingw64\bin;$env:PATH"
 
-# Build. The toolchain named in rust-toolchain.toml is downloaded automatically.
+# Build. rustup downloads the toolchain named in rust-toolchain.toml if it is missing.
 Write-Host 'Building jewelcase (the first build takes a few minutes) ...'
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
