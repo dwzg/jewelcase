@@ -120,6 +120,7 @@ pub fn stage_rip(
     cuetools: &Path,
     rip: &RipOutput,
     keep_rip: bool,
+    flac_level: u8,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<StagedDisc, String> {
     let cue_disc = cue::parse(&rip.cue)?;
@@ -145,12 +146,19 @@ pub fn stage_rip(
         disc.id.push('_');
     }
 
-    let files = ripper::encode_tracks(cuetools, &rip.wav, &cue_disc, &disc.dir(), &mut |done, total| {
-        progress(
-            done as f32 / total.max(1) as f32,
-            &format!("Encoding track {} of {total}", (done + 1).min(total)),
-        );
-    })
+    let files = ripper::encode_tracks(
+        cuetools,
+        &rip.wav,
+        &cue_disc,
+        &disc.dir(),
+        flac_level,
+        &mut |done, total| {
+            progress(
+                done as f32 / total.max(1) as f32,
+                &format!("Encoding track {} of {total}", (done + 1).min(total)),
+            );
+        },
+    )
     .inspect_err(|_| {
         let _ = fs::remove_dir_all(disc.dir());
     })?;

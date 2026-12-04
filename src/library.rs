@@ -1,6 +1,7 @@
 //! Album metadata as edited in the GUI, tag writing and filing into the library.
 
 use crate::mb::{self, Cover, Http, Release, VARIOUS_ARTISTS_ID};
+use crate::naming::Naming;
 use crate::staging::StagedDisc;
 use metaflac::block::{Block, BlockType, Picture, PictureType};
 use std::fs;
@@ -47,7 +48,7 @@ pub struct AlbumMeta {
     country: String,
     status: String,
     script: String,
-    media: String,
+    pub(crate) media: String,
     release_types: Vec<String>,
     release_id: String,
     group_id: String,
@@ -147,61 +148,38 @@ impl AlbumMeta {
             .unwrap_or(0)
     }
 
-    pub fn album_dir(&self, library: &str) -> PathBuf {
-        let artist = if self.various {
-            "Various Artists"
-        } else {
-            self.albumartist.as_str()
+    /// Made-up albums for the naming preview in the settings.
+    pub fn example(various: bool) -> AlbumMeta {
+        let track = |artist: &str, title: &str| TrackMeta {
+            number: 3,
+            title: title.into(),
+            artist: artist.into(),
+            ..Default::default()
         };
-        Path::new(library)
-            .join(sanitize(artist, true))
-            .join(sanitize(&self.album, true))
-    }
-
-    pub fn file_name(&self, track: &TrackMeta) -> String {
-        let disc = if self.disc_total > 1 {
-            format!("{}-", self.disc_number)
-        } else {
-            String::new()
+        let mut meta = AlbumMeta {
+            date: "2008-09-17".into(),
+            original_date: "2008-09-17".into(),
+            label: "Metal Blade Records".into(),
+            catno: "3984-14693-2".into(),
+            media: "CD".into(),
+            disc_number: 2,
+            disc_total: 2,
+            various,
+            ..Default::default()
         };
-        let name = if self.various {
-            format!("{disc}{:02}. {} - {}", track.number, track.artist, track.title)
+        if various {
+            meta.album = "Awesome Mix: Vol. 1".into();
+            meta.albumartist = "Various Artists".into();
+            meta.disc_number = 1;
+            meta.disc_total = 1;
+            meta.tracks = vec![track("David Bowie", "Moonage Daydream")];
         } else {
-            format!("{disc}{:02}. {}", track.number, track.title)
-        };
-        format!("{}.flac", sanitize(&name, false))
+            meta.album = "Twilight of the Thunder God".into();
+            meta.albumartist = "Amon Amarth".into();
+            meta.tracks = vec![track("Amon Amarth", "Where Is Your God?")];
+        }
+        meta
     }
-}
-
-/// Make a path component Windows-safe, using the same lookalike characters as the
-/// existing library ("∕" for "/", "꞉" for ":", "？" for "?").
-pub fn sanitize(text: &str, is_folder: bool) -> String {
-    let mut out: String = text
-        .chars()
-        .map(|c| match c {
-            '/' => '\u{2215}',
-            ':' => '\u{A789}',
-            '?' => '\u{FF1F}',
-            '<' | '>' | '"' | '|' | '*' | '\\' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(180)
-        .collect();
-    if is_folder {
-        // Windows drops trailing dots from folder names.
-        let kept = out.trim_end_matches('.').len();
-        let dots = out.len() - kept;
-        out.truncate(kept);
-        out.push_str(&"\u{2024}".repeat(dots));
-    }
-    if out.is_empty() {
-        out.push_str("Unknown");
-    }
-    out
 }
 
 fn image_mime(data: &[u8]) -> &'static str {
@@ -296,6 +274,7 @@ fn write_tags(
 pub fn import_disc(
     http: &Http,
     library: &str,
+    naming: &Naming,
     disc: &StagedDisc,
     meta: &AlbumMeta,
     cover: Option<Cover>,
@@ -323,7 +302,7 @@ pub fn import_disc(
         }
     }
     let found = lyrics.iter().flatten().count();
-    let dir = import(library, disc, meta, cover_data, &lyrics, say)?;
+    let dir = import(library, naming, disc, meta, cover_data, &lyrics, say)?;
     let lyrics_note = if fetch_lyrics {
         format!(", lyrics for {found} of {count} tracks")
     } else {
@@ -337,6 +316,7 @@ pub fn import_disc(
 /// already exists the import is refused before anything is changed.
 pub fn import(
     library: &str,
+    naming: &Naming,
     disc: &StagedDisc,
     meta: &AlbumMeta,
     cover: Option<Vec<u8>>,
@@ -349,8 +329,12 @@ pub fn import(
     if meta.album.trim().is_empty() || meta.albumartist.trim().is_empty() {
         return Err("album and album artist must not be empty".into());
     }
-    let dir = meta.album_dir(library);
-    let targets: Vec<PathBuf> = meta.tracks.iter().map(|t| dir.join(meta.file_name(t))).collect();
+    let targets: Vec<PathBuf> = meta.tracks.iter().map(|t| naming.target(library, meta, t)).collect();
+    let dir = targets
+        .first()
+        .and_then(|t| t.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(library));
     for (i, target) in targets.iter().enumerate() {
         if target.exists() {
             return Err(format!("already in the library: {}", target.display()));
@@ -376,7 +360,9 @@ pub fn import(
             .map_err(|e| format!("tagging track {}: {e}", track.number))?;
     }
 
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    for folder in targets.iter().filter_map(|t| t.parent()) {
+        fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+    }
     for (i, (track, target)) in meta.tracks.iter().zip(&targets).enumerate() {
         progress(&format!(
             "Copying track {} of {} to the library",

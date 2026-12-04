@@ -2,6 +2,7 @@
 
 use crate::library::{self, AlbumMeta};
 use crate::mb::{self, Candidate, Cover, Http, Release};
+use crate::naming::{self, Naming};
 use crate::ripper;
 use crate::settings::Settings;
 use crate::staging::{self, StagedDisc};
@@ -351,7 +352,7 @@ fn spawn_rip(tx: &Sender<Msg>, ctx: &egui::Context, http: &Arc<Http>, settings: 
                 if settings.eject {
                     ripper::eject(&drive);
                 }
-                staging::stage_rip(&http, &cuetools, &rip, false, &mut |f, s| {
+                staging::stage_rip(&http, &cuetools, &rip, false, settings.flac_level, &mut |f, s| {
                     worker_send(&tx, &ctx, Msg::RipProgress(f, s.to_string()));
                 })
             })();
@@ -467,6 +468,7 @@ impl App {
         let fetch_lyrics = editor.fetch_lyrics;
         let (tx, ctx, http, disc) = (self.tx.clone(), ctx.clone(), self.http.clone(), disc.clone());
         let library = self.settings.library.clone();
+        let naming = self.settings.naming.clone();
         thread::spawn(move || {
             let id = disc.id.clone();
             let mut say = |text: &str| {
@@ -479,7 +481,7 @@ impl App {
                     },
                 );
             };
-            let result = library::import_disc(&http, &library, &disc, &meta, cover, fetch_lyrics, &mut say);
+            let result = library::import_disc(&http, &library, &naming, &disc, &meta, cover, fetch_lyrics, &mut say);
             worker_send(
                 &tx,
                 &ctx,
@@ -820,6 +822,8 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .vscroll(true)
+            .max_height(ctx.screen_rect().height() - 70.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
         window.show(ctx, |ui| {
             let draft = &mut self.settings_draft;
@@ -870,6 +874,23 @@ impl App {
                         });
                     ui.end_row();
 
+                    ui.label("FLAC compression");
+                    let level_text = |level: u8| match level {
+                        8 => "8 - highest standard level (recommended)".to_string(),
+                        5 => "5 - faster, slightly larger files".to_string(),
+                        11 => "11 - smallest files, non-standard (some players may refuse them)".to_string(),
+                        other => other.to_string(),
+                    };
+                    egui::ComboBox::from_id_salt("flac_level")
+                        .width(360.0)
+                        .selected_text(level_text(draft.flac_level))
+                        .show_ui(ui, |ui| {
+                            for level in [8, 5, 11] {
+                                ui.selectable_value(&mut draft.flac_level, level, level_text(level));
+                            }
+                        });
+                    ui.end_row();
+
                     ui.label("After ripping");
                     ui.checkbox(&mut draft.eject, "Eject the disc");
                     ui.end_row();
@@ -886,7 +907,10 @@ impl App {
                     );
                     ui.end_row();
                 });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            ui.separator();
+            naming_settings_ui(ui, &mut draft.naming);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let save_button = egui::Button::new(RichText::new("Save").strong().color(Color32::WHITE))
                     .fill(PRIMARY_BUTTON)
@@ -950,6 +974,7 @@ impl App {
                     &self.textures,
                     &self.thumbs_failed,
                     &self.settings.library,
+                    &self.settings.naming,
                     &mut actions,
                     &mut wanted,
                 );
@@ -985,6 +1010,81 @@ impl eframe::App for App {
 fn field(ui: &mut egui::Ui, text: &mut String, width: f32) {
     let height = ui.spacing().interact_size.y;
     ui.add_sized([width, height], egui::TextEdit::singleline(text));
+}
+
+/// The "File naming" part of the settings: preset, templates and a live example.
+fn naming_settings_ui(ui: &mut egui::Ui, naming: &mut Naming) {
+    ui.label(RichText::new("File naming").strong());
+    ui.add_space(4.0);
+    egui::Grid::new("naming")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("Scheme");
+            egui::ComboBox::from_id_salt("naming_preset")
+                .width(430.0)
+                .selected_text(naming.preset_name().unwrap_or("Custom"))
+                .show_ui(ui, |ui| {
+                    for preset in naming::PRESETS {
+                        let selected = naming.preset_name() == Some(preset.name);
+                        if ui.selectable_label(selected, preset.name).clicked() {
+                            naming.album = preset.album.to_string();
+                            naming.compilation = preset.compilation.to_string();
+                        }
+                    }
+                });
+            ui.end_row();
+
+            for (label, various) in [("Albums", false), ("Compilations", true)] {
+                let template = if various {
+                    &mut naming.compilation
+                } else {
+                    &mut naming.album
+                };
+                ui.label(label);
+                ui.add(
+                    egui::TextEdit::singleline(template)
+                        .desired_width(520.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                ui.end_row();
+
+                let unknown = naming::unknown_placeholders(template);
+                ui.label("");
+                if unknown.is_empty() {
+                    let example = library::AlbumMeta::example(various);
+                    let path = naming.relative_path(&example, &example.tracks[0]);
+                    ui.label(RichText::new(format!("e.g. {}", path.display())).weak());
+                } else {
+                    ui.label(RichText::new(format!("Unknown placeholder: {{{}}}", unknown.join("}, {"))).color(BAD));
+                }
+                ui.end_row();
+            }
+
+            ui.label("Characters");
+            ui.checkbox(
+                &mut naming.lookalikes,
+                "Replace  ?  :  /  with the lookalikes  \u{FF1F}  \u{A789}  \u{2215}  (off: use _ instead)",
+            );
+            ui.end_row();
+        });
+    ui.collapsing("Placeholders and optional parts", |ui| {
+        ui.label("Text in [square brackets] is only used when the placeholders inside have a value,");
+        ui.label("e.g. [{disc}-] adds \"2-\" on multi-disc releases and nothing on single discs.");
+        ui.add_space(4.0);
+        egui::Grid::new("placeholders")
+            .num_columns(4)
+            .spacing([14.0, 3.0])
+            .show(ui, |ui| {
+                for pair in naming::PLACEHOLDERS.chunks(2) {
+                    for (name, meaning) in pair {
+                        ui.label(RichText::new(format!("{{{name}}}")).monospace());
+                        ui.label(RichText::new(*meaning).weak());
+                    }
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 /// Two-line list entry (album, artist); long names are cut off with an ellipsis and
@@ -1109,6 +1209,7 @@ fn editor_ui(
     textures: &HashMap<String, egui::TextureHandle>,
     thumbs_failed: &HashSet<String>,
     library: &str,
+    naming: &Naming,
     actions: &mut Vec<Action>,
     wanted: &mut Vec<Cover>,
 ) {
@@ -1295,10 +1396,15 @@ fn editor_ui(
 
     // ---- import
     section(ui, "Import");
-    let folder = ed.meta.album_dir(library);
-    ui.label(format!("Goes to: {}", folder.display()));
     if let Some(first) = ed.meta.tracks.first() {
-        ui.label(RichText::new(format!("File names like: {}", ed.meta.file_name(first))).weak());
+        let target = naming.target(library, &ed.meta, first);
+        let folder = target.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let file = target
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        ui.label(format!("Goes to: {folder}"));
+        ui.label(RichText::new(format!("File names like: {file}")).weak());
     }
     ui.add_space(4.0);
     // An import error is shown right where the import was started.

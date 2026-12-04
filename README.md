@@ -48,6 +48,29 @@ File naming:
 Each disc of a multi-disc release is imported on its own; the discs end up in the
 same album folder.
 
+### Changing the naming scheme
+
+The table above is the default. **Settings > File naming** offers a few common
+presets and lets you edit the two templates (albums, compilations) directly, with a
+live example underneath:
+
+```text
+{albumartist}/{album}/[{disc}-]{track}. {title}
+```
+
+- `/` separates folders; the last part is the file name (`.flac` is added).
+- `{placeholders}`: albumartist, album, artist, title, track, disc, discnumber,
+  disctotal, year, originalyear, date, label, catno, media.
+- Text in `[square brackets]` is only used when the placeholders inside have a value:
+  `[{disc}-]` gives `2-` on multi-disc releases and nothing otherwise, `[ ({year})]`
+  disappears when the date is unknown.
+- Characters Windows forbids are replaced with lookalikes (`？ ꞉ ∕`) or, if you turn
+  that off, with `_`. The tags always keep the original text.
+
+**FLAC compression** is also a setting: 8 (default) is the highest standard level;
+11 gives slightly smaller files but uses a non-standard stream that some hardware
+players refuse.
+
 ## Command line
 
 ```text
@@ -93,5 +116,6 @@ can be checked without clicking through it: `SELECT` (staged disc id), `SCROLL`,
 | `src/cue.rs` | cue sheet parsing, MusicBrainz disc ID |
 | `src/mb.rs` | MusicBrainz, Cover Art Archive, iTunes, LRCLIB lookups |
 | `src/library.rs` | metadata model, tag writing, filing into the library |
+| `src/naming.rs` | file naming templates and presets (`cargo test` covers them) |
 | `src/staging.rs` | ripped discs waiting for import |
 | `src/settings.rs` | settings and working folders |

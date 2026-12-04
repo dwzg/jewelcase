@@ -468,8 +468,16 @@ pub fn encode_tracks(
     wav: &Path,
     disc: &CueDisc,
     dest: &Path,
+    level: u8,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<String>, String> {
+    // Levels above 8 produce smaller files but leave the FLAC "subset" that every
+    // player is guaranteed to handle, so the encoder wants them enabled explicitly.
+    let level = level.min(11);
+    let mut quality = vec![format!("-{level}")];
+    if level > 8 {
+        quality.push("--lax".into());
+    }
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let info = wav_info(wav)?;
     let total = info.total_samples();
@@ -489,7 +497,9 @@ pub fn encode_tracks(
         let out = dest.join(&name);
 
         let mut child = Command::new(cuetools.join(ENCODER_EXE))
-            .args(["-q", "-f", "-8", "-V", "-o"])
+            .args(["-q", "-f"])
+            .args(&quality)
+            .args(["-V", "-o"])
             .arg(&out)
             .arg("-")
             .stdin(Stdio::piped())

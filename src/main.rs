@@ -6,6 +6,7 @@ mod app;
 mod cue;
 mod library;
 mod mb;
+mod naming;
 mod ripper;
 mod settings;
 mod staging;
@@ -18,7 +19,9 @@ fn stage_existing_rip(folder: &str, http: &mb::Http) -> Result<(), String> {
     let settings = settings::Settings::load();
     let cuetools = ripper::find_cuetools(&settings.cuetools_dir)?;
     let rip = ripper::rip_output(std::path::Path::new(folder))?;
-    let disc = staging::stage_rip(http, &cuetools, &rip, true, &mut |_, status| println!("{status}"))?;
+    let disc = staging::stage_rip(http, &cuetools, &rip, true, settings.flac_level, &mut |_, status| {
+        println!("{status}")
+    })?;
     println!(
         "Staged {} ({} tracks, {})",
         disc.name(),
@@ -54,7 +57,7 @@ fn rip_now(http: &mb::Http) -> Result<(), String> {
     if settings.eject {
         ripper::eject(&drive);
     }
-    let disc = staging::stage_rip(http, &cuetools, &rip, false, &mut |_, _| {})?;
+    let disc = staging::stage_rip(http, &cuetools, &rip, false, settings.flac_level, &mut |_, _| {})?;
     println!(
         "Staged {} ({} tracks, {})",
         disc.name(),
@@ -96,6 +99,7 @@ fn import_staged(http: &mb::Http) -> Result<(), String> {
             library::import_disc(
                 http,
                 &settings.library,
+                &settings.naming,
                 &disc,
                 &meta,
                 cover,

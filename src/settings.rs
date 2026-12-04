@@ -1,5 +1,6 @@
 //! User settings (per machine) and the folders the app works in.
 
+use crate::naming::Naming;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -21,6 +22,10 @@ pub struct Settings {
     pub cover_size: String,
     /// Folder containing the CUETools executables; empty = auto-detect.
     pub cuetools_dir: String,
+    /// How files are named and where they go below the library folder.
+    pub naming: Naming,
+    /// FLAC compression level: 0-8 are standard, 9-11 need a non-standard stream.
+    pub flac_level: u8,
 }
 
 impl Default for Settings {
@@ -34,6 +39,8 @@ impl Default for Settings {
             fetch_lyrics: true,
             cover_size: "1200".into(),
             cuetools_dir: String::new(),
+            naming: Naming::default(),
+            flac_level: 8,
         }
     }
 }
