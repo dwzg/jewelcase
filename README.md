@@ -1,0 +1,84 @@
+# cd-rip
+
+Rip audio CDs, tag them from MusicBrainz and file them into a music library
+(for example a NAS share). Windows only.
+
+1. **Rip** – the CUETools console ripper reads the disc (secure mode, checked
+   against AccurateRip) and the tracks are encoded to FLAC.
+2. **Review** – the disc is looked up on MusicBrainz by its disc ID. In the window
+   you pick the release, edit album and track fields, and choose the cover
+   (Cover Art Archive, iTunes artwork, or your own image file).
+3. **Import** – tags (Picard-compatible, including MusicBrainz IDs), the embedded
+   cover and lyrics (from LRCLIB, when available) are written, and the files are
+   moved to `Library\Artist\Album\01. Title.flac`.
+
+Ripping runs in the background, so you can review one disc while the next one rips.
+
+## Setup on a new machine
+
+```powershell
+git clone <this repo>
+cd cd-rip
+.\setup.ps1
+```
+
+`setup.ps1` installs CUETools, Rust and the MinGW linker tools with winget if they
+are missing (no admin rights needed) and builds `target\release\cd-rip.exe`.
+Start the exe, open **Settings** and set the CD drive and the library folder.
+
+The exe is self-contained: on a machine that already has CUETools you can also
+just copy `cd-rip.exe` over instead of building it.
+
+## Use
+
+- Insert a disc, click **Rip disc** (or tick *Rip automatically when a disc is inserted*).
+- The disc appears in the list on the left when it is done. Check the release,
+  fields and cover, then click **Import to library**.
+- Nothing in the library is ever overwritten: if a file already exists, the import
+  is refused and the rip stays staged.
+
+File naming:
+
+| Case | Path |
+| --- | --- |
+| Normal album | `Artist\Album\01. Title.flac` |
+| Multi-disc release | `Artist\Album\2-01. Title.flac` |
+| Compilation | `Various Artists\Album\01. Artist - Title.flac` |
+
+Each disc of a multi-disc release is imported on its own; the discs end up in the
+same album folder.
+
+## Command line
+
+```text
+cd-rip --rip                  rip the disc in the drive and stage it, no window
+cd-rip --import-staged        import staged discs that MusicBrainz identifies
+                              unambiguously (one exact disc ID match), with that
+                              release's front cover; the rest waits for review
+cd-rip --rip --import-staged  both, for fully unattended ripping
+cd-rip --stage-rip <folder>   stage a finished CUETools rip (WAV + cue) from a folder
+```
+
+Release builds have no console window, so these print nothing when started from a
+terminal; use a debug build (`cargo build`) to see the output.
+
+## Where things are stored
+
+| What | Where |
+| --- | --- |
+| Settings | `%APPDATA%\cd-rip\settings.json` |
+| Staged discs (ripped, not yet imported) | `%LOCALAPPDATA%\cd-rip\staging` |
+| Rip logs and cue sheets | `%LOCALAPPDATA%\cd-rip\logs` |
+| Rip in progress | `%LOCALAPPDATA%\cd-rip\rips` |
+
+## Code layout
+
+| File | Purpose |
+| --- | --- |
+| `src/app.rs` | the window (egui) and background jobs |
+| `src/ripper.rs` | drive handling, CUETools ripper, FLAC encoding |
+| `src/cue.rs` | cue sheet parsing, MusicBrainz disc ID |
+| `src/mb.rs` | MusicBrainz, Cover Art Archive, iTunes, LRCLIB lookups |
+| `src/library.rs` | metadata model, tag writing, filing into the library |
+| `src/staging.rs` | ripped discs waiting for import |
+| `src/settings.rs` | settings and working folders |

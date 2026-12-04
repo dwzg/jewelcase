@@ -1,0 +1,74 @@
+//! User settings (per machine) and the folders the app works in.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Optical drive, e.g. "E:".
+    pub drive: String,
+    /// Root folder of the music library, e.g. `\\nas\share\music`.
+    pub library: String,
+    /// "burst", "secure" or "paranoid".
+    pub rip_mode: String,
+    pub eject: bool,
+    /// Start ripping as soon as a disc is inserted.
+    pub auto_rip: bool,
+    pub fetch_lyrics: bool,
+    /// Size of the embedded cover: "500", "1200" or "original".
+    pub cover_size: String,
+    /// Folder containing the CUETools executables; empty = auto-detect.
+    pub cuetools_dir: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            drive: crate::ripper::first_optical_drive().unwrap_or_else(|| "D:".into()),
+            library: String::new(),
+            rip_mode: "secure".into(),
+            eject: true,
+            auto_rip: false,
+            fetch_lyrics: true,
+            cover_size: "1200".into(),
+            cuetools_dir: String::new(),
+        }
+    }
+}
+
+fn env_dir(var: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn settings_file() -> PathBuf {
+    env_dir("APPDATA").join("cd-rip").join("settings.json")
+}
+
+/// Rips in progress, staged discs and rip logs live here.
+pub fn work_dir() -> PathBuf {
+    env_dir("LOCALAPPDATA").join("cd-rip")
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        fs::read_to_string(settings_file())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let file = settings_file();
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(file, text).map_err(|e| e.to_string())
+    }
+
+    pub fn drive_letter(&self) -> String {
+        self.drive.trim().trim_end_matches('\\').to_uppercase()
+    }
+}
