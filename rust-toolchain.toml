@@ -1,5 +1,7 @@
-# Any recent stable Rust works. The GNU host (x86_64-pc-windows-gnu) builds without
-# Visual Studio; setup.ps1 and the CI workflows select it and provide the linker tools.
+# The Rust version is pinned so that builds are reproducible and CI only changes when
+# this number does. To update: set the new version here and fix any new lint warnings.
+# The GNU host (x86_64-pc-windows-gnu) builds without Visual Studio; setup.ps1 and the
+# CI workflows select it and provide the linker tools.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
