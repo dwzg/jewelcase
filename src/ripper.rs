@@ -198,12 +198,19 @@ pub fn rip(
         .current_dir(out)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("cannot start the ripper: {e}"))?;
 
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    // The ripper reports progress on stderr and prints the disc summary on stdout.
+    let mut summary = child.stdout.take().expect("piped stdout");
+    let summary_reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = summary.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).to_string()
+    });
+    let mut stdout = child.stderr.take().expect("piped stderr");
     let mut messages: Vec<String> = Vec::new();
     let mut line: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
@@ -234,7 +241,9 @@ pub fn rip(
     handle_line(&line, &mut messages);
 
     let status = child.wait().map_err(|e| e.to_string())?;
-    let tail = || messages.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" | ");
+    let summary = summary_reader.join().unwrap_or_default();
+    messages.extend(summary.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && parse_progress(l).is_none()));
+    let tail =|| messages.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" | ");
     if !status.success() {
         return Err(format!("the ripper failed: {}", tail()));
     }
