@@ -185,15 +185,24 @@ impl App {
             thread::spawn(move || {
                 let mut last = None;
                 loop {
-                    if !busy.load(Ordering::Relaxed) {
+                    // The drive is left alone while the ripper reads from it, but it is
+                    // watched again as soon as the disc is ejected: the next disc is
+                    // usually inserted while the previous one is still being encoded.
+                    if !DRIVE_IN_USE.load(Ordering::Relaxed) {
                         let settings = shared.lock().unwrap().clone();
                         let present = ripper::audio_disc_present(&settings.drive_letter());
+                        if !present {
+                            DISC_HANDLED.store(false, Ordering::Relaxed);
+                        }
                         if last != Some(present) {
                             last = Some(present);
                             worker_send(&tx, &ctx, Msg::DiscPresent(present));
-                            if present && settings.auto_rip {
-                                spawn_rip(&tx, &ctx, &http, settings, &busy);
-                            }
+                        }
+                        // Start as soon as the previous disc is finished; a disc that was
+                        // already ripped (or failed) is not ripped again by itself.
+                        let fresh = present && !DISC_HANDLED.load(Ordering::Relaxed);
+                        if fresh && settings.auto_rip && !busy.load(Ordering::Relaxed) {
+                            spawn_rip(&tx, &ctx, &http, settings, &busy);
                         }
                     }
                     thread::sleep(Duration::from_millis(1500));
@@ -327,12 +336,20 @@ impl App {
     }
 }
 
+/// True while the ripper is reading the disc; the drive watcher keeps its hands off then.
+static DRIVE_IN_USE: AtomicBool = AtomicBool::new(false);
+/// True once the disc currently in the drive has been ripped (or the attempt failed), so
+/// automatic ripping does not start on it again. Cleared when the disc is removed.
+static DISC_HANDLED: AtomicBool = AtomicBool::new(false);
+
 /// Rip the disc in the drive and stage it, in a background thread. Does nothing if a
 /// rip is already running.
 fn spawn_rip(tx: &Sender<Msg>, ctx: &egui::Context, http: &Arc<Http>, settings: Settings, busy: &Arc<AtomicBool>) {
     if busy.swap(true, Ordering::Relaxed) {
         return;
     }
+    DISC_HANDLED.store(true, Ordering::Relaxed);
+    DRIVE_IN_USE.store(true, Ordering::Relaxed);
     let (tx, ctx, http, busy) = (tx.clone(), ctx.clone(), http.clone(), busy.clone());
     worker_send(&tx, &ctx, Msg::RipProgress(0.0, "Starting".into()));
     {
@@ -352,10 +369,13 @@ fn spawn_rip(tx: &Sender<Msg>, ctx: &egui::Context, http: &Arc<Http>, settings: 
                 if settings.eject {
                     ripper::eject(&drive);
                 }
+                // Reading is done; encoding does not need the drive.
+                DRIVE_IN_USE.store(false, Ordering::Relaxed);
                 staging::stage_rip(&http, &cuetools, &rip, false, settings.flac_level, &mut |f, s| {
                     worker_send(&tx, &ctx, Msg::RipProgress(f, s.to_string()));
                 })
             })();
+            DRIVE_IN_USE.store(false, Ordering::Relaxed);
             busy.store(false, Ordering::Relaxed);
             worker_send(&tx, &ctx, Msg::RipFinished(result));
         });
