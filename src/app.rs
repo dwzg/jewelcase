@@ -143,6 +143,7 @@ pub struct App {
     /// Debug builds only: fixed scroll position for screenshots (see `apply_test_hooks`).
     test_scroll: Option<f32>,
     /// Debug builds only: save a screenshot to this file at this time, then exit.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     test_shot: Option<(String, std::time::Instant, bool)>,
 }
 
