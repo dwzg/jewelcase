@@ -19,3 +19,8 @@ rfd = "0.15"
 [profile.release]
 opt-level = 2
 strip = true
+
+# Optimise dependencies in debug builds too; font loading and image decoding are
+# painfully slow otherwise.
+[profile.dev.package."*"]
+opt-level = 2

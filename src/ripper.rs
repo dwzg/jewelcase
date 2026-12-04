@@ -50,32 +50,69 @@ pub fn first_optical_drive() -> Option<String> {
         .find(|drive| unsafe { GetDriveTypeW(wide(&format!("{drive}\\")).as_ptr()) } == DRIVE_CDROM)
 }
 
-/// True if the drive holds a disc with audio tracks.
-pub fn audio_disc_present(drive: &str) -> bool {
-    fs::read_dir(format!("{drive}\\"))
-        .map(|entries| {
-            entries.flatten().any(|e| {
-                e.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cda"))
-            })
-        })
-        .unwrap_or(false)
-}
-
-pub fn eject(drive: &str) {
+/// Open the drive itself (not the file system on the disc).
+unsafe fn open_drive(drive: &str) -> isize {
     const GENERIC_READ: u32 = 0x8000_0000;
     const SHARE_READ_WRITE: u32 = 3;
     const OPEN_EXISTING: u32 = 3;
-    const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
-    unsafe {
-        let handle = CreateFileW(
-            wide(&format!("\\\\.\\{drive}")).as_ptr(),
-            GENERIC_READ,
-            SHARE_READ_WRITE,
+    CreateFileW(
+        wide(&format!("\\\\.\\{drive}")).as_ptr(),
+        GENERIC_READ,
+        SHARE_READ_WRITE,
+        std::ptr::null_mut(),
+        OPEN_EXISTING,
+        0,
+        std::ptr::null_mut(),
+    )
+}
+
+/// Number of audio tracks on the disc in the drive; 0 without a disc or for a pure
+/// data disc. Reads the disc's table of contents, so it also recognises "enhanced"
+/// CDs, which Windows shows as a data disc (files instead of audio tracks).
+pub fn audio_track_count(drive: &str) -> usize {
+    const IOCTL_CDROM_READ_TOC: u32 = 0x0002_4000;
+    const LEAD_OUT: u8 = 0xAA;
+    const DATA_TRACK: u8 = 0x04;
+    // CDROM_TOC: length (2 bytes), first track, last track, then 8 bytes per track:
+    // reserved, control/ADR, track number, reserved, address (4 bytes).
+    let mut toc = [0u8; 804];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        let handle = open_drive(drive);
+        if handle == -1 {
+            return 0;
+        }
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_CDROM_READ_TOC,
             std::ptr::null_mut(),
-            OPEN_EXISTING,
             0,
+            toc.as_mut_ptr() as *mut c_void,
+            toc.len() as u32,
+            &mut returned,
             std::ptr::null_mut(),
         );
+        CloseHandle(handle);
+        ok
+    };
+    if ok == 0 || returned < 4 {
+        return 0;
+    }
+    toc[4..(returned as usize).min(toc.len())]
+        .chunks_exact(8)
+        .filter(|track| track[2] != LEAD_OUT && track[2] != 0 && track[1] & DATA_TRACK == 0)
+        .count()
+}
+
+/// True if the drive holds a disc with audio tracks.
+pub fn audio_disc_present(drive: &str) -> bool {
+    audio_track_count(drive) > 0
+}
+
+pub fn eject(drive: &str) {
+    const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+    unsafe {
+        let handle = open_drive(drive);
         if handle != -1 {
             let mut returned = 0u32;
             DeviceIoControl(
@@ -153,9 +190,11 @@ pub struct RipOutput {
 }
 
 fn find_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
-    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))
-    })
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)))
 }
 
 /// Locate the files of a finished rip in `dir`.
@@ -165,18 +204,51 @@ pub fn rip_output(dir: &Path) -> Result<RipOutput, String> {
     if fs::metadata(&wav).map(|m| m.len()).unwrap_or(0) <= 44 {
         return Err("the ripped audio file is empty".into());
     }
-    Ok(RipOutput { dir: dir.to_path_buf(), cue, wav, log: find_ext(dir, "log") })
+    Ok(RipOutput {
+        dir: dir.to_path_buf(),
+        cue,
+        wav,
+        log: find_ext(dir, "log"),
+    })
 }
 
-/// "Progress : 17%; 24,57x; 0 (0,00%) errors; 00:01:50/00:10:46" -> (0.17, "17%; 24,57x; ...")
+/// "00:01:50" -> 110
+fn parse_clock(text: &str) -> Option<u32> {
+    let parts: Vec<u32> = text.trim().split(':').filter_map(|p| p.parse().ok()).collect();
+    (parts.len() == 3).then(|| parts[0] * 3600 + parts[1] * 60 + parts[2])
+}
+
+/// "Progress : 17%; 24,57x; 0 (0,00%) errors; 00:01:50/00:10:46"
+/// -> (0.17, "17%  ·  25x speed  ·  about 8:56 left")
 fn parse_progress(line: &str) -> Option<(f32, String)> {
-    if !(line.starts_with("Progress") || line.starts_with("Retry")) {
+    if !line.starts_with("Progress") {
         return None;
     }
     let (_, rest) = line.split_once(':')?;
-    let rest = rest.trim();
-    let percent: f32 = rest.split('%').next()?.trim().parse().ok()?;
-    Some((percent / 100.0, rest.to_string()))
+    let fields: Vec<&str> = rest.split(';').map(str::trim).collect();
+    let percent: f32 = fields.first()?.trim_end_matches('%').trim().parse().ok()?;
+    let mut status = vec![format!("{percent:.0}%")];
+    let speed = fields
+        .get(1)
+        .and_then(|s| s.trim_end_matches('x').replace(',', ".").parse::<f32>().ok());
+    if let Some(speed) = speed {
+        status.push(format!("{speed:.0}x speed"));
+    }
+    let remaining = fields.get(3).and_then(|times| {
+        let (elapsed, total) = times.split_once('/')?;
+        Some(parse_clock(total)?.saturating_sub(parse_clock(elapsed)?))
+    });
+    if let Some(seconds) = remaining {
+        status.push(format!("about {}:{:02} left", seconds / 60, seconds % 60));
+    }
+    let errors = fields
+        .get(2)
+        .and_then(|e| e.split_whitespace().next()?.parse::<u32>().ok())
+        .unwrap_or(0);
+    if errors > 0 {
+        status.push(format!("{errors} read errors so far"));
+    }
+    Some((percent / 100.0, status.join("  ·  ")))
 }
 
 /// Rip the disc in `drive` into `out` (WAV image + cue sheet + log).
@@ -214,13 +286,22 @@ pub fn rip(
     let mut messages: Vec<String> = Vec::new();
     let mut line: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut furthest = 0.0f32;
     let mut handle_line = |line: &[u8], messages: &mut Vec<String>| {
         let text = String::from_utf8_lossy(line).trim().to_string();
-        if text.is_empty() {
+        // "Retry" lines report the verification pass of secure mode, a little behind the
+        // main progress; showing both would make the progress bar jump back and forth.
+        if text.is_empty() || text.starts_with("Retry") {
             return;
         }
         match parse_progress(&text) {
-            Some((fraction, status)) => progress(fraction, &status),
+            // Re-reads can make the ripper report a lower figure for a moment; the bar
+            // only ever moves forward.
+            Some((fraction, status)) if fraction >= furthest => {
+                furthest = fraction;
+                progress(fraction, &status);
+            }
+            Some(_) => {}
             None => messages.push(text),
         }
     };
@@ -242,8 +323,22 @@ pub fn rip(
 
     let status = child.wait().map_err(|e| e.to_string())?;
     let summary = summary_reader.join().unwrap_or_default();
-    messages.extend(summary.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && parse_progress(l).is_none()));
-    let tail =|| messages.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" | ");
+    messages.extend(
+        summary
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && parse_progress(l).is_none()),
+    );
+    let tail = || {
+        messages
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
     if !status.success() {
         return Err(format!("the ripper failed: {}", tail()));
     }
@@ -316,7 +411,8 @@ pub fn wav_info(path: &Path) -> Result<WavInfo, String> {
     loop {
         let mut chunk = [0u8; 8];
         file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        file.read_exact(&mut chunk).map_err(|_| "WAV file has no data chunk".to_string())?;
+        file.read_exact(&mut chunk)
+            .map_err(|_| "WAV file has no data chunk".to_string())?;
         let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
         match &chunk[0..4] {
             b"fmt " => {
@@ -333,7 +429,13 @@ pub fn wav_info(path: &Path) -> Result<WavInfo, String> {
                 let data_offset = pos + 8;
                 let available = file_len - data_offset;
                 let data_len = if size == 0 || size > available { available } else { size };
-                return Ok(WavInfo { channels, sample_rate, bits, data_offset, data_len });
+                return Ok(WavInfo {
+                    channels,
+                    sample_rate,
+                    bits,
+                    data_offset,
+                    data_len,
+                });
             }
             _ => {}
         }

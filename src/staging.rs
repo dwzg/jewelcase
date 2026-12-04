@@ -61,8 +61,16 @@ impl StagedDisc {
     }
 
     pub fn name(&self) -> String {
-        let artist = if self.artist.is_empty() { "Unknown artist" } else { &self.artist };
-        let album = if self.album.is_empty() { "Unknown album" } else { &self.album };
+        let artist = if self.artist.is_empty() {
+            "Unknown artist"
+        } else {
+            &self.artist
+        };
+        let album = if self.album.is_empty() {
+            "Unknown album"
+        } else {
+            &self.album
+        };
         format!("{artist} - {album}")
     }
 
@@ -93,7 +101,13 @@ pub fn list() -> Vec<StagedDisc> {
 
 fn safe_file_name(name: &str) -> String {
     name.chars()
-        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if "<>:\"/\\|?*".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim_matches([' ', '.'])
         .to_string()
@@ -132,7 +146,10 @@ pub fn stage_rip(
     }
 
     let files = ripper::encode_tracks(cuetools, &rip.wav, &cue_disc, &disc.dir(), &mut |done, total| {
-        progress(done as f32 / total.max(1) as f32, &format!("Encoding track {} of {total}", (done + 1).min(total)));
+        progress(
+            done as f32 / total.max(1) as f32,
+            &format!("Encoding track {} of {total}", (done + 1).min(total)),
+        );
     })
     .inspect_err(|_| {
         let _ = fs::remove_dir_all(disc.dir());

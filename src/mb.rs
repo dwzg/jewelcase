@@ -41,11 +41,32 @@ impl Http {
             .tls_connector(Arc::new(tls))
             .timeout(Duration::from_secs(60))
             .build();
-        Ok(Http { agent, last_mb_call: Mutex::new(Instant::now() - Duration::from_secs(5)) })
+        Ok(Http {
+            agent,
+            last_mb_call: Mutex::new(Instant::now() - Duration::from_secs(5)),
+        })
     }
 
     /// GET with retries. `Ok(None)` means "not found".
     fn get(&self, url: &str) -> Result<Option<ureq::Response>, String> {
+        let started = Instant::now();
+        let result = self.get_inner(url);
+        if std::env::var_os("CDRIP_TRACE").is_some() {
+            eprintln!(
+                "{:>6} ms  {}  {}",
+                started.elapsed().as_millis(),
+                result
+                    .as_ref()
+                    .map(|r| r.is_some())
+                    .map_err(|e| e.clone())
+                    .map_or_else(|e| e, |found| if found { "ok".into() } else { "not found".into() }),
+                url
+            );
+        }
+        result
+    }
+
+    fn get_inner(&self, url: &str) -> Result<Option<ureq::Response>, String> {
         let mut last_error = String::new();
         for attempt in 0..3 {
             if url.starts_with(MB) {
@@ -111,7 +132,10 @@ pub struct Candidate {
 }
 
 fn artist_credit(credit: &Value) -> String {
-    list(credit).iter().map(|c| text(c, "name") + &text(c, "joinphrase")).collect()
+    list(credit)
+        .iter()
+        .map(|c| text(c, "name") + &text(c, "joinphrase"))
+        .collect()
 }
 
 fn artist_credit_sort(credit: &Value) -> String {
@@ -248,7 +272,11 @@ impl Release {
     pub fn summary(&self) -> Candidate {
         let mut formats: Vec<String> = Vec::new();
         for medium in &self.media {
-            formats.push(if medium.format.is_empty() { "?".into() } else { medium.format.clone() });
+            formats.push(if medium.format.is_empty() {
+                "?".into()
+            } else {
+                medium.format.clone()
+            });
         }
         Candidate {
             id: self.id.clone(),
@@ -266,13 +294,15 @@ impl Release {
 }
 
 fn artist_ids(credit: &Value) -> Vec<String> {
-    list(credit).iter().map(|c| text(&c["artist"], "id")).filter(|s| !s.is_empty()).collect()
+    list(credit)
+        .iter()
+        .map(|c| text(&c["artist"], "id"))
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub fn fetch_release(http: &Http, id: &str) -> Result<Release, String> {
-    let url = format!(
-        "{MB}/release/{id}?fmt=json&inc=artist-credits+recordings+labels+release-groups+isrcs+discids"
-    );
+    let url = format!("{MB}/release/{id}?fmt=json&inc=artist-credits+recordings+labels+release-groups+isrcs+discids");
     let r = http.json(&url)?.ok_or("release not found on MusicBrainz")?;
     let (label, catno) = label_info(&r);
     let group = &r["release-group"];
@@ -281,7 +311,10 @@ pub fn fetch_release(http: &Http, id: &str) -> Result<Release, String> {
         release_types.push(primary.to_lowercase());
     }
     release_types.extend(
-        list(&group["secondary-types"]).iter().filter_map(|t| t.as_str()).map(str::to_lowercase),
+        list(&group["secondary-types"])
+            .iter()
+            .filter_map(|t| t.as_str())
+            .map(str::to_lowercase),
     );
 
     let media = list(&r["media"])
@@ -371,7 +404,11 @@ fn caa_images(http: &Http, entity: &str, id: &str, size: &str, prefix: &str) -> 
                 size => thumbs[size].as_str().or(thumbs["large"].as_str()).unwrap_or(original),
             };
             let types: Vec<&str> = list(&image["types"]).iter().filter_map(|t| t.as_str()).collect();
-            let kind = if types.is_empty() { "Image".to_string() } else { types.join(", ") };
+            let kind = if types.is_empty() {
+                "Image".to_string()
+            } else {
+                types.join(", ")
+            };
             let front = image["front"].as_bool().unwrap_or(false);
             Some((
                 front,
@@ -411,7 +448,12 @@ pub fn find_covers(http: &Http, release_id: &str, group_id: &str, artist: &str, 
             _ => "3000",
         };
         // The store search is fuzzy; only keep results for this artist and album.
-        let simple = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        let simple = |s: &str| {
+            s.to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        };
         let (want_artist, want_album) = (simple(artist), simple(album));
         for result in list(&reply["results"]) {
             let same_artist = simple(&text(result, "artistName")) == want_artist;
@@ -435,7 +477,11 @@ pub fn find_covers(http: &Http, release_id: &str, group_id: &str, artist: &str, 
 // ---------------------------------------------------------------- lyrics
 
 fn plain_lyrics(entry: &Value) -> Option<String> {
-    entry["plainLyrics"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    entry["plainLyrics"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Plain-text lyrics from LRCLIB, if it has them.

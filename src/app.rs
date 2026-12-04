@@ -2,9 +2,9 @@
 
 use crate::library::{self, AlbumMeta};
 use crate::mb::{self, Candidate, Cover, Http, Release};
+use crate::ripper;
 use crate::settings::Settings;
 use crate::staging::{self, StagedDisc};
-use crate::ripper;
 use eframe::egui::{self, Color32, RichText};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,18 +16,77 @@ use std::time::Duration;
 const GOOD: Color32 = Color32::from_rgb(120, 200, 120);
 const WARN: Color32 = Color32::from_rgb(230, 180, 80);
 const BAD: Color32 = Color32::from_rgb(235, 110, 110);
+const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
+const PRIMARY_BUTTON: Color32 = Color32::from_rgb(0, 92, 148);
+const COVER_TILE: f32 = 150.0;
+const CJK_NUDGE: f32 = 0.16;
+
+/// egui's built-in fonts only cover Latin text. Add Windows fonts as fallbacks so that
+/// Japanese, Chinese and Korean titles and the lookalike characters used in file names
+/// show up instead of empty boxes.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    // (candidate files, vertical nudge so the glyphs sit on the Latin baseline)
+    let groups: [(&[&str], f32); 5] = [
+        (&["segoeui.ttf"], 0.0),
+        (&["seguisym.ttf"], 0.0),
+        (&["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"], CJK_NUDGE),
+        (&["msyh.ttc", "simsun.ttc"], CJK_NUDGE),
+        (&["malgun.ttf"], 0.0),
+    ];
+    for (group, nudge) in groups {
+        let found = group
+            .iter()
+            .find_map(|file| std::fs::read(dir.join(file)).ok().map(|data| (*file, data)));
+        if let Some((name, data)) = found {
+            fonts.font_data.insert(
+                name.to_string(),
+                Arc::new(egui::FontData::from_owned(data).tweak(egui::FontTweak {
+                    y_offset_factor: nudge,
+                    ..Default::default()
+                })),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().push(name.to_string());
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
 
 /// Results sent from worker threads to the GUI.
 enum Msg {
     DiscPresent(bool),
     RipProgress(f32, String),
     RipFinished(Result<StagedDisc, String>),
-    ReleaseLoaded { disc: String, release_id: String, result: Result<Release, String> },
-    CoversLoaded { disc: String, release_id: String, covers: Vec<Cover> },
-    Thumb { key: String, image: Option<egui::ColorImage> },
-    SearchDone { disc: String, result: Result<Vec<Candidate>, String> },
-    ImportProgress { disc: String, text: String },
-    ImportDone { disc: String, result: Result<String, String> },
+    ReleaseLoaded {
+        disc: String,
+        release_id: String,
+        result: Result<Release, String>,
+    },
+    CoversLoaded {
+        disc: String,
+        release_id: String,
+        covers: Vec<Cover>,
+    },
+    Thumb {
+        key: String,
+        image: Option<egui::ColorImage>,
+    },
+    SearchDone {
+        disc: String,
+        result: Result<Vec<Candidate>, String>,
+    },
+    ImportProgress {
+        disc: String,
+        text: String,
+    },
+    ImportDone {
+        disc: String,
+        result: Result<String, String>,
+    },
 }
 
 /// Things the editor asks the app to do (collected while drawing).
@@ -67,8 +126,8 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     http: Arc<Http>,
-    /// Drive letter shared with the disc watcher thread.
-    drive: Arc<Mutex<String>>,
+    /// Copy of the settings for the disc watcher thread.
+    shared_settings: Arc<Mutex<Settings>>,
     busy: Arc<AtomicBool>,
     disc_present: bool,
     rip_progress: f32,
@@ -81,6 +140,10 @@ pub struct App {
     thumbs_failed: HashSet<String>,
     status: String,
     status_is_error: bool,
+    /// Debug builds only: fixed scroll position for screenshots (see `apply_test_hooks`).
+    test_scroll: Option<f32>,
+    /// Debug builds only: save a screenshot to this file at this time, then exit.
+    test_shot: Option<(String, std::time::Instant, bool)>,
 }
 
 fn worker_send(tx: &Sender<Msg>, ctx: &egui::Context, msg: Msg) {
@@ -99,23 +162,36 @@ fn decode_thumb(bytes: &[u8]) -> Option<egui::ColorImage> {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, http: Http) -> App {
         cc.egui_ctx.set_zoom_factor(1.15);
+        install_fonts(&cc.egui_ctx);
         let settings = Settings::load();
         let (tx, rx) = channel();
-        let drive = Arc::new(Mutex::new(settings.drive_letter()));
+        let shared_settings = Arc::new(Mutex::new(settings.clone()));
+        let http = Arc::new(http);
         let busy = Arc::new(AtomicBool::new(false));
 
-        // Watch the drive for discs being inserted and removed.
+        // Watch the drive for discs being inserted and removed. Automatic ripping starts
+        // from here rather than from the window, so it also works while the window is
+        // minimized and not being redrawn.
         {
-            let (tx, ctx, drive, busy) = (tx.clone(), cc.egui_ctx.clone(), drive.clone(), busy.clone());
+            let (tx, ctx, http, shared, busy) = (
+                tx.clone(),
+                cc.egui_ctx.clone(),
+                http.clone(),
+                shared_settings.clone(),
+                busy.clone(),
+            );
             thread::spawn(move || {
                 let mut last = None;
                 loop {
                     if !busy.load(Ordering::Relaxed) {
-                        let letter = drive.lock().unwrap().clone();
-                        let present = ripper::audio_disc_present(&letter);
+                        let settings = shared.lock().unwrap().clone();
+                        let present = ripper::audio_disc_present(&settings.drive_letter());
                         if last != Some(present) {
                             last = Some(present);
                             worker_send(&tx, &ctx, Msg::DiscPresent(present));
+                            if present && settings.auto_rip {
+                                spawn_rip(&tx, &ctx, &http, settings, &busy);
+                            }
                         }
                     }
                     thread::sleep(Duration::from_millis(1500));
@@ -129,8 +205,8 @@ impl App {
             settings,
             tx,
             rx,
-            http: Arc::new(http),
-            drive,
+            http,
+            shared_settings,
             busy,
             disc_present: false,
             rip_progress: 0.0,
@@ -143,11 +219,90 @@ impl App {
             thumbs_failed: HashSet::new(),
             status: String::new(),
             status_is_error: false,
+            test_scroll: None,
+            test_shot: None,
         };
-        if let Some(first) = app.discs.first().map(|d| d.id.clone()) {
-            app.select(first, &cc.egui_ctx);
+        #[cfg(debug_assertions)]
+        app.apply_test_hooks(&cc.egui_ctx);
+        if app.selected.is_none() {
+            if let Some(first) = app.discs.first().map(|d| d.id.clone()) {
+                app.select(first, &cc.egui_ctx);
+            }
         }
         app
+    }
+
+    /// Debug builds only: environment variables that start the window in a given state,
+    /// so screenshots of every state can be taken without clicking through the GUI.
+    #[cfg(debug_assertions)]
+    fn apply_test_hooks(&mut self, ctx: &egui::Context) {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        if let Some(id) = var("CDRIP_TEST_SELECT") {
+            self.select(id.clone(), ctx);
+            if let Some(editor) = self.editors.get_mut(&id) {
+                match var("CDRIP_TEST_EDITOR").as_deref() {
+                    Some("importing") => editor.importing = Some("Fetching lyrics for track 7 of 15".into()),
+                    Some("error") => {
+                        editor.error = Some(
+                            "Import failed: already in the library: \\\\nas\\music\\Artist\\Album\\01. Title.flac"
+                                .into(),
+                        )
+                    }
+                    Some("discard") => editor.confirm_discard = true,
+                    _ => {}
+                }
+            }
+        }
+        self.show_settings = var("CDRIP_TEST_SETTINGS").is_some();
+        if let Some(text) = var("CDRIP_TEST_BUSY") {
+            self.busy.store(true, Ordering::Relaxed);
+            self.rip_progress = 0.42;
+            self.rip_status = text;
+        }
+        if let Some(text) = var("CDRIP_TEST_STATUS") {
+            self.set_status(text, false);
+        }
+        if let Some(text) = var("CDRIP_TEST_ERROR") {
+            self.set_status(text, true);
+        }
+        self.test_scroll = var("CDRIP_TEST_SCROLL").and_then(|v| v.parse().ok());
+        if let Some(path) = var("CDRIP_TEST_SHOT") {
+            let seconds: f32 = var("CDRIP_TEST_SHOT_AFTER").and_then(|v| v.parse().ok()).unwrap_or(8.0);
+            self.test_shot = Some((
+                path,
+                std::time::Instant::now() + Duration::from_secs_f32(seconds),
+                false,
+            ));
+        }
+    }
+
+    /// Debug builds only: take the screenshot requested by CDRIP_TEST_SHOT and exit.
+    #[cfg(debug_assertions)]
+    fn run_test_shot(&mut self, ctx: &egui::Context) {
+        let Some((path, at, requested)) = &mut self.test_shot else {
+            return;
+        };
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = shot {
+            let _ = image::save_buffer(
+                &*path,
+                image.as_raw(),
+                image.width() as u32,
+                image.height() as u32,
+                image::ColorType::Rgba8,
+            );
+            std::process::exit(0);
+        }
+        if !*requested && std::time::Instant::now() >= *at {
+            *requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
@@ -158,20 +313,40 @@ impl App {
     // ------------------------------------------------------------ background work
 
     fn start_rip(&mut self, ctx: &egui::Context) {
-        if self.busy.swap(true, Ordering::Relaxed) {
-            return;
-        }
         self.rip_progress = 0.0;
         self.rip_status = "Starting".into();
-        let (tx, ctx, http, settings, busy) =
-            (self.tx.clone(), ctx.clone(), self.http.clone(), self.settings.clone(), self.busy.clone());
+        spawn_rip(&self.tx, ctx, &self.http, self.settings.clone(), &self.busy);
+    }
+
+    /// Push the current settings to the disc watcher and save them.
+    fn store_settings(&mut self) -> Result<(), String> {
+        *self.shared_settings.lock().unwrap() = self.settings.clone();
+        self.settings.save()
+    }
+}
+
+/// Rip the disc in the drive and stage it, in a background thread. Does nothing if a
+/// rip is already running.
+fn spawn_rip(tx: &Sender<Msg>, ctx: &egui::Context, http: &Arc<Http>, settings: Settings, busy: &Arc<AtomicBool>) {
+    if busy.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (tx, ctx, http, busy) = (tx.clone(), ctx.clone(), http.clone(), busy.clone());
+    worker_send(&tx, &ctx, Msg::RipProgress(0.0, "Starting".into()));
+    {
         thread::spawn(move || {
             let result = (|| {
                 let cuetools = ripper::find_cuetools(&settings.cuetools_dir)?;
                 let drive = settings.drive_letter();
-                let rip = ripper::rip(&cuetools, &drive, &settings.rip_mode, &staging::new_rip_dir(), &mut |f, s| {
-                    worker_send(&tx, &ctx, Msg::RipProgress(f, format!("Ripping: {s}")));
-                })?;
+                let rip = ripper::rip(
+                    &cuetools,
+                    &drive,
+                    &settings.rip_mode,
+                    &staging::new_rip_dir(),
+                    &mut |f, s| {
+                        worker_send(&tx, &ctx, Msg::RipProgress(f, format!("Ripping: {s}")));
+                    },
+                )?;
                 if settings.eject {
                     ripper::eject(&drive);
                 }
@@ -183,9 +358,13 @@ impl App {
             worker_send(&tx, &ctx, Msg::RipFinished(result));
         });
     }
+}
 
+impl App {
     fn load_release(&mut self, disc: &str, release_id: String, ctx: &egui::Context) {
-        let Some(editor) = self.editors.get_mut(disc) else { return };
+        let Some(editor) = self.editors.get_mut(disc) else {
+            return;
+        };
         editor.release_id = Some(release_id.clone());
         editor.loading = true;
         editor.error = None;
@@ -193,11 +372,30 @@ impl App {
         let size = self.settings.cover_size.clone();
         thread::spawn(move || {
             let result = mb::fetch_release(&http, &release_id);
-            let found = result.as_ref().ok().map(|r| (r.group_id.clone(), r.artist.clone(), r.title.clone()));
-            worker_send(&tx, &ctx, Msg::ReleaseLoaded { disc: disc.clone(), release_id: release_id.clone(), result });
+            let found = result
+                .as_ref()
+                .ok()
+                .map(|r| (r.group_id.clone(), r.artist.clone(), r.title.clone()));
+            worker_send(
+                &tx,
+                &ctx,
+                Msg::ReleaseLoaded {
+                    disc: disc.clone(),
+                    release_id: release_id.clone(),
+                    result,
+                },
+            );
             if let Some((group, artist, title)) = found {
                 let covers = mb::find_covers(&http, &release_id, &group, &artist, &title, &size);
-                worker_send(&tx, &ctx, Msg::CoversLoaded { disc, release_id, covers });
+                worker_send(
+                    &tx,
+                    &ctx,
+                    Msg::CoversLoaded {
+                        disc,
+                        release_id,
+                        covers,
+                    },
+                );
             }
         });
     }
@@ -205,10 +403,22 @@ impl App {
     /// Cover search for discs without a MusicBrainz release (store artwork only).
     fn load_covers_by_name(&mut self, disc: &StagedDisc, ctx: &egui::Context) {
         let (tx, ctx, http, id) = (self.tx.clone(), ctx.clone(), self.http.clone(), disc.id.clone());
-        let (artist, album, size) = (disc.artist.clone(), disc.album.clone(), self.settings.cover_size.clone());
+        let (artist, album, size) = (
+            disc.artist.clone(),
+            disc.album.clone(),
+            self.settings.cover_size.clone(),
+        );
         thread::spawn(move || {
             let covers = mb::find_covers(&http, "", "", &artist, &album, &size);
-            worker_send(&tx, &ctx, Msg::CoversLoaded { disc: id, release_id: String::new(), covers });
+            worker_send(
+                &tx,
+                &ctx,
+                Msg::CoversLoaded {
+                    disc: id,
+                    release_id: String::new(),
+                    covers,
+                },
+            );
         });
     }
 
@@ -222,7 +432,14 @@ impl App {
                 Some(data) => decode_thumb(data),
                 None => http.bytes(&cover.thumb_url).ok().and_then(|bytes| decode_thumb(&bytes)),
             };
-            worker_send(&tx, &ctx, Msg::Thumb { key: cover.thumb_url, image });
+            worker_send(
+                &tx,
+                &ctx,
+                Msg::Thumb {
+                    key: cover.thumb_url,
+                    image,
+                },
+            );
         });
     }
 
@@ -239,7 +456,9 @@ impl App {
     }
 
     fn start_import(&mut self, disc: &StagedDisc, ctx: &egui::Context) {
-        let Some(editor) = self.editors.get_mut(&disc.id) else { return };
+        let Some(editor) = self.editors.get_mut(&disc.id) else {
+            return;
+        };
         editor.importing = Some("Starting".into());
         editor.error = None;
         let meta = editor.meta.clone();
@@ -250,10 +469,24 @@ impl App {
         thread::spawn(move || {
             let id = disc.id.clone();
             let mut say = |text: &str| {
-                worker_send(&tx, &ctx, Msg::ImportProgress { disc: id.clone(), text: text.to_string() });
+                worker_send(
+                    &tx,
+                    &ctx,
+                    Msg::ImportProgress {
+                        disc: id.clone(),
+                        text: text.to_string(),
+                    },
+                );
             };
             let result = library::import_disc(&http, &library, &disc, &meta, cover, fetch_lyrics, &mut say);
-            worker_send(&tx, &ctx, Msg::ImportDone { disc: id.clone(), result });
+            worker_send(
+                &tx,
+                &ctx,
+                Msg::ImportDone {
+                    disc: id.clone(),
+                    result,
+                },
+            );
         });
     }
 
@@ -264,7 +497,9 @@ impl App {
         if self.editors.contains_key(&id) {
             return;
         }
-        let Some(disc) = self.discs.iter().find(|d| d.id == id).cloned() else { return };
+        let Some(disc) = self.discs.iter().find(|d| d.id == id).cloned() else {
+            return;
+        };
         self.editors.insert(
             id.clone(),
             Editor {
@@ -305,11 +540,7 @@ impl App {
     fn handle(&mut self, msg: Msg, ctx: &egui::Context) {
         match msg {
             Msg::DiscPresent(present) => {
-                let inserted = present && !self.disc_present;
                 self.disc_present = present;
-                if inserted && self.settings.auto_rip && !self.busy.load(Ordering::Relaxed) {
-                    self.start_rip(ctx);
-                }
             }
             Msg::RipProgress(fraction, status) => {
                 self.rip_progress = fraction;
@@ -324,9 +555,17 @@ impl App {
                 }
             }
             Msg::RipFinished(Err(error)) => self.set_status(format!("Rip failed: {error}"), true),
-            Msg::ReleaseLoaded { disc, release_id, result } => {
-                let Some(staged) = self.discs.iter().find(|d| d.id == disc) else { return };
-                let Some(editor) = self.editors.get_mut(&disc) else { return };
+            Msg::ReleaseLoaded {
+                disc,
+                release_id,
+                result,
+            } => {
+                let Some(staged) = self.discs.iter().find(|d| d.id == disc) else {
+                    return;
+                };
+                let Some(editor) = self.editors.get_mut(&disc) else {
+                    return;
+                };
                 if editor.release_id.as_deref() != Some(&release_id) {
                     return; // the user has picked another release in the meantime
                 }
@@ -335,7 +574,11 @@ impl App {
                     Ok(release) => {
                         editor.medium = AlbumMeta::matching_medium(staged, &release);
                         editor.meta = AlbumMeta::from_release(staged, &release, editor.medium);
-                        let known = staged.candidates.iter().chain(&editor.extra).any(|c| c.id == release.id);
+                        let known = staged
+                            .candidates
+                            .iter()
+                            .chain(&editor.extra)
+                            .any(|c| c.id == release.id);
                         if !known {
                             editor.extra.push(release.summary());
                         }
@@ -345,18 +588,32 @@ impl App {
                     Err(error) => editor.error = Some(format!("Could not load the release: {error}")),
                 }
             }
-            Msg::CoversLoaded { disc, release_id, covers } => {
-                let Some(editor) = self.editors.get_mut(&disc) else { return };
+            Msg::CoversLoaded {
+                disc,
+                release_id,
+                covers,
+            } => {
+                let Some(editor) = self.editors.get_mut(&disc) else {
+                    return;
+                };
                 if editor.release_id.clone().unwrap_or_default() != release_id {
                     return;
                 }
                 // Keep covers the user added from local files, and keep one selected.
-                let selected_url = editor.cover.and_then(|i| editor.covers.get(i)).map(|c| c.thumb_url.clone());
+                let selected_url = editor
+                    .cover
+                    .and_then(|i| editor.covers.get(i))
+                    .map(|c| c.thumb_url.clone());
                 let local: Vec<Cover> = editor.covers.drain(..).filter(|c| c.data.is_some()).collect();
                 editor.covers = covers;
                 editor.covers.extend(local);
                 editor.cover = selected_url
-                    .and_then(|url| editor.covers.iter().position(|c| c.data.is_some() && c.thumb_url == url))
+                    .and_then(|url| {
+                        editor
+                            .covers
+                            .iter()
+                            .position(|c| c.data.is_some() && c.thumb_url == url)
+                    })
                     .or(if editor.covers.is_empty() { None } else { Some(0) });
                 editor.covers_loading = false;
             }
@@ -370,14 +627,22 @@ impl App {
                 }
             },
             Msg::SearchDone { disc, result } => {
-                let Some(staged) = self.discs.iter().find(|d| d.id == disc) else { return };
-                let Some(editor) = self.editors.get_mut(&disc) else { return };
+                let Some(staged) = self.discs.iter().find(|d| d.id == disc) else {
+                    return;
+                };
+                let Some(editor) = self.editors.get_mut(&disc) else {
+                    return;
+                };
                 editor.searching = false;
                 match result {
                     Ok(found) if found.is_empty() => editor.error = Some("No releases found.".into()),
                     Ok(found) => {
                         for candidate in found {
-                            let known = staged.candidates.iter().chain(&editor.extra).any(|c| c.id == candidate.id);
+                            let known = staged
+                                .candidates
+                                .iter()
+                                .chain(&editor.extra)
+                                .any(|c| c.id == candidate.id);
                             if !known {
                                 editor.extra.push(candidate);
                             }
@@ -413,7 +678,9 @@ impl App {
         match action {
             Action::LoadRelease(id) => self.load_release(&disc.id, id, ctx),
             Action::Find => {
-                let Some(editor) = self.editors.get(&disc.id) else { return };
+                let Some(editor) = self.editors.get(&disc.id) else {
+                    return;
+                };
                 let query = editor.query.trim().to_string();
                 match mb::release_id_from(&query) {
                     Some(id) => self.load_release(&disc.id, id, ctx),
@@ -441,7 +708,10 @@ impl App {
                             self.textures.remove(&key);
                             self.thumbs_requested.remove(&key);
                             editor.covers.push(Cover {
-                                label: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                                label: path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
                                 thumb_url: key.clone(),
                                 full_url: key,
                                 data: Some(Arc::new(data)),
@@ -480,11 +750,17 @@ impl App {
                 } else {
                     ui.label(format!("No audio CD in {drive}"));
                 }
-                if ui.add_enabled(!busy && self.disc_present, egui::Button::new("Rip disc")).clicked() {
+                if ui
+                    .add_enabled(!busy && self.disc_present, egui::Button::new("Rip disc"))
+                    .clicked()
+                {
                     self.start_rip(ctx);
                 }
-                if ui.checkbox(&mut self.settings.auto_rip, "Rip automatically when a disc is inserted").changed() {
-                    let _ = self.settings.save();
+                if ui
+                    .checkbox(&mut self.settings.auto_rip, "Rip automatically when a disc is inserted")
+                    .changed()
+                {
+                    let _ = self.store_settings();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Settings").clicked() {
@@ -501,7 +777,11 @@ impl App {
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.add_space(3.0);
-            let color = if self.status_is_error { BAD } else { ui.visuals().text_color() };
+            let color = if self.status_is_error {
+                BAD
+            } else {
+                ui.visuals().text_color()
+            };
             ui.label(RichText::new(&self.status).color(color));
             ui.add_space(3.0);
         });
@@ -517,7 +797,7 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for disc in &self.discs {
                     let selected = self.selected.as_deref() == Some(&disc.id);
-                    if ui.selectable_label(selected, disc.name()).clicked() {
+                    if disc_entry(ui, disc, selected) {
                         clicked = Some(disc.id.clone());
                     }
                 }
@@ -534,65 +814,99 @@ impl App {
         }
         let mut open = true;
         let mut save = false;
-        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let mut cancel = false;
+        let window = egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
+        window.show(ctx, |ui| {
             let draft = &mut self.settings_draft;
-            egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("CD drive");
-                ui.add(egui::TextEdit::singleline(&mut draft.drive).desired_width(60.0));
-                ui.end_row();
+            egui::Grid::new("settings")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("CD drive");
+                    ui.add(egui::TextEdit::singleline(&mut draft.drive).desired_width(60.0));
+                    ui.end_row();
 
-                ui.label("Music library");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut draft.library).desired_width(360.0));
-                    if ui.button("Browse").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            draft.library = folder.display().to_string();
+                    ui.label("Music library");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut draft.library).desired_width(360.0));
+                        if ui.button("Browse").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                draft.library = folder.display().to_string();
+                            }
                         }
-                    }
+                    });
+                    ui.end_row();
+
+                    ui.label("Rip mode");
+                    egui::ComboBox::from_id_salt("rip_mode")
+                        .selected_text(draft.rip_mode.clone())
+                        .show_ui(ui, |ui| {
+                            for (mode, hint) in [
+                                ("burst", "burst (fast, single pass)"),
+                                ("secure", "secure (reads everything twice)"),
+                                ("paranoid", "paranoid (slowest, for damaged discs)"),
+                            ] {
+                                ui.selectable_value(&mut draft.rip_mode, mode.to_string(), hint);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Embedded cover size");
+                    egui::ComboBox::from_id_salt("cover_size")
+                        .selected_text(draft.cover_size.clone())
+                        .show_ui(ui, |ui| {
+                            for (size, hint) in [
+                                ("500", "500 px"),
+                                ("1200", "1200 px"),
+                                ("original", "original (can be very large)"),
+                            ] {
+                                ui.selectable_value(&mut draft.cover_size, size.to_string(), hint);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("After ripping");
+                    ui.checkbox(&mut draft.eject, "Eject the disc");
+                    ui.end_row();
+
+                    ui.label("Lyrics");
+                    ui.checkbox(&mut draft.fetch_lyrics, "Fetch lyrics by default");
+                    ui.end_row();
+
+                    ui.label("CUETools folder");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.cuetools_dir)
+                            .hint_text("found automatically")
+                            .desired_width(360.0),
+                    );
+                    ui.end_row();
                 });
-                ui.end_row();
-
-                ui.label("Rip mode");
-                egui::ComboBox::from_id_salt("rip_mode").selected_text(draft.rip_mode.clone()).show_ui(ui, |ui| {
-                    for (mode, hint) in [
-                        ("burst", "burst (fast, single pass)"),
-                        ("secure", "secure (reads everything twice)"),
-                        ("paranoid", "paranoid (slowest, for damaged discs)"),
-                    ] {
-                        ui.selectable_value(&mut draft.rip_mode, mode.to_string(), hint);
-                    }
-                });
-                ui.end_row();
-
-                ui.label("Embedded cover size");
-                egui::ComboBox::from_id_salt("cover_size").selected_text(draft.cover_size.clone()).show_ui(ui, |ui| {
-                    for (size, hint) in [("500", "500 px"), ("1200", "1200 px"), ("original", "original (can be very large)")] {
-                        ui.selectable_value(&mut draft.cover_size, size.to_string(), hint);
-                    }
-                });
-                ui.end_row();
-
-                ui.label("After ripping");
-                ui.checkbox(&mut draft.eject, "Eject the disc");
-                ui.end_row();
-
-                ui.label("Lyrics");
-                ui.checkbox(&mut draft.fetch_lyrics, "Fetch lyrics by default");
-                ui.end_row();
-
-                ui.label("CUETools folder");
-                ui.add(egui::TextEdit::singleline(&mut draft.cuetools_dir).hint_text("found automatically").desired_width(360.0));
-                ui.end_row();
-            });
             ui.add_space(8.0);
-            if ui.button("Save").clicked() {
-                save = true;
-            }
+            ui.horizontal(|ui| {
+                let save_button = egui::Button::new(RichText::new("Save").strong().color(Color32::WHITE))
+                    .fill(PRIMARY_BUTTON)
+                    .min_size(egui::vec2(90.0, 26.0));
+                if ui.add(save_button).clicked() {
+                    save = true;
+                }
+                if ui
+                    .add(egui::Button::new("Cancel").min_size(egui::vec2(90.0, 26.0)))
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
         });
+        if cancel {
+            open = false;
+        }
         if save {
             self.settings = self.settings_draft.clone();
-            *self.drive.lock().unwrap() = self.settings.drive_letter();
-            match self.settings.save() {
+            match self.store_settings() {
                 Ok(()) => self.set_status("Settings saved", false),
                 Err(error) => self.set_status(format!("Could not save settings: {error}"), true),
             }
@@ -604,7 +918,11 @@ impl App {
 
     fn central(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            let disc = self.selected.as_ref().and_then(|id| self.discs.iter().find(|d| d.id == *id)).cloned();
+            let disc = self
+                .selected
+                .as_ref()
+                .and_then(|id| self.discs.iter().find(|d| d.id == *id))
+                .cloned();
             let Some(disc) = disc else {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
@@ -614,10 +932,16 @@ impl App {
                 });
                 return;
             };
-            let Some(mut editor) = self.editors.remove(&disc.id) else { return };
+            let Some(mut editor) = self.editors.remove(&disc.id) else {
+                return;
+            };
             let mut actions = Vec::new();
             let mut wanted = Vec::new();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if let Some(offset) = self.test_scroll {
+                area = area.vertical_scroll_offset(offset);
+            }
+            area.show(ui, |ui| {
                 editor_ui(
                     ui,
                     &disc,
@@ -645,6 +969,8 @@ impl eframe::App for App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg, ctx);
         }
+        #[cfg(debug_assertions)]
+        self.run_test_shot(ctx);
         self.top_bar(ctx);
         self.disc_list(ctx);
         self.central(ctx);
@@ -660,14 +986,60 @@ fn field(ui: &mut egui::Ui, text: &mut String, width: f32) {
     ui.add_sized([width, height], egui::TextEdit::singleline(text));
 }
 
+/// Two-line list entry (album, artist); long names are cut off with an ellipsis and
+/// shown in full on hover. Returns true when clicked.
+fn disc_entry(ui: &mut egui::Ui, disc: &StagedDisc, selected: bool) -> bool {
+    let size = egui::vec2(ui.available_width(), 44.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.visuals();
+    if selected {
+        ui.painter().rect_filled(rect, 4.0, visuals.selection.bg_fill);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    let album = if disc.album.is_empty() {
+        "Unknown album"
+    } else {
+        &disc.album
+    };
+    let artist = if disc.artist.is_empty() {
+        "Unknown artist"
+    } else {
+        &disc.artist
+    };
+    let (album_text, artist_text) = if selected {
+        (
+            RichText::new(album).strong().color(Color32::WHITE),
+            RichText::new(artist).small().color(Color32::from_gray(220)),
+        )
+    } else {
+        (RichText::new(album).strong(), RichText::new(artist).small())
+    };
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 4.0))));
+    inner.spacing_mut().item_spacing.y = 1.0;
+    inner.add(egui::Label::new(album_text).truncate().selectable(false));
+    inner.add(egui::Label::new(artist_text).truncate().selectable(false));
+    response.on_hover_text(disc.name()).clicked()
+}
+
+fn cover_caption(ui: &mut egui::Ui, label: &str, selected: bool) {
+    let caption = if selected {
+        RichText::new(format!("✔ {label}")).small().strong().color(GOOD)
+    } else {
+        RichText::new(label).small()
+    };
+    ui.add(egui::Label::new(caption).truncate()).on_hover_text(label);
+}
+
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(14.0);
     ui.label(RichText::new(title).strong().size(15.0));
     ui.add_space(4.0);
 }
 
-fn candidate_text(c: &Candidate) -> String {
-    let mut parts = vec![format!("{} - {}", c.artist, c.title)];
+/// What tells editions of the same album apart: date, country, format, label, numbers.
+fn candidate_details(c: &Candidate) -> String {
     let mut details = Vec::new();
     for value in [&c.date, &c.country, &c.format, &c.label, &c.catno] {
         if !value.is_empty() {
@@ -677,15 +1049,54 @@ fn candidate_text(c: &Candidate) -> String {
     if !c.barcode.is_empty() {
         details.push(format!("barcode {}", c.barcode));
     }
-    if !details.is_empty() {
-        parts.push(format!("[{}]", details.join(", ")));
+    details.join("  ·  ")
+}
+
+/// A fixed-size square showing a cover (or a placeholder text). Returns true when clicked.
+fn cover_tile(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>, placeholder: &str, selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(COVER_TILE, COVER_TILE), egui::Sense::click());
+    let visuals = ui.visuals();
+    ui.painter().rect_filled(rect, 4.0, visuals.extreme_bg_color);
+    match texture {
+        Some(texture) => {
+            let size = texture.size_vec2();
+            let inner = COVER_TILE - 10.0;
+            let scale = (inner / size.x).min(inner / size.y);
+            let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
+            egui::Image::new(texture).paint_at(ui, image_rect);
+        }
+        None => {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                placeholder,
+                egui::FontId::proportional(13.0),
+                visuals.weak_text_color(),
+            );
+        }
     }
-    parts.join("  ")
+    let stroke = if selected {
+        egui::Stroke::new(2.5_f32, ACCENT)
+    } else if response.hovered() {
+        egui::Stroke::new(1.0_f32, visuals.widgets.hovered.fg_stroke.color)
+    } else {
+        egui::Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color)
+    };
+    ui.painter().rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn medium_text(medium: &mb::Medium) -> String {
-    let format = if medium.format.is_empty() { "Disc" } else { &medium.format };
-    let title = if medium.title.is_empty() { String::new() } else { format!(": {}", medium.title) };
+    let format = if medium.format.is_empty() {
+        "Disc"
+    } else {
+        &medium.format
+    };
+    let title = if medium.title.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", medium.title)
+    };
     format!("{format} {}{title} ({} tracks)", medium.position, medium.tracks.len())
 }
 
@@ -700,10 +1111,12 @@ fn editor_ui(
     actions: &mut Vec<Action>,
     wanted: &mut Vec<Cover>,
 ) {
-    if ed.importing.is_some() {
-        ui.disable();
-    }
-    ui.heading(disc.name());
+    // Keep the content clear of the scroll bar on the right.
+    ui.set_max_width(ui.available_width() - 16.0);
+    // Everything except the import status is locked while an import is running.
+    let importing = ed.importing.is_some();
+    ui.add_enabled_ui(!importing, |ui| {
+    ui.label(RichText::new(disc.name()).heading().strong());
     let verified = disc.verification.contains("all ");
     ui.label(RichText::new(format!("Rip check: {}", disc.verification)).color(if verified { GOOD } else { WARN }));
 
@@ -713,12 +1126,16 @@ fn editor_ui(
         ui.label("MusicBrainz does not know this disc by its disc ID. Search for the release below, or fill in the fields by hand.");
     }
     for candidate in disc.candidates.iter().chain(&ed.extra) {
-        ui.horizontal(|ui| {
+        // Wraps onto further lines when the window is too narrow for the details.
+        ui.horizontal_wrapped(|ui| {
             let selected = ed.release_id.as_deref() == Some(&candidate.id);
-            if ui.radio(selected, candidate_text(candidate)).clicked() && !selected {
+            let title = format!("{} - {}", candidate.artist, candidate.title);
+            if ui.radio(selected, title).clicked() && !selected {
                 actions.push(Action::LoadRelease(candidate.id.clone()));
             }
-            ui.hyperlink_to("open", format!("https://musicbrainz.org/release/{}", candidate.id));
+            ui.label(RichText::new(candidate_details(candidate)).weak());
+            ui.hyperlink_to("open", format!("https://musicbrainz.org/release/{}", candidate.id))
+                .on_hover_text("Open this release on musicbrainz.org");
         });
     }
     ui.horizontal(|ui| {
@@ -764,15 +1181,16 @@ fn editor_ui(
             .color(WARN),
         );
     }
-    if let Some(error) = &ed.error {
+    if let Some(error) = ed.error.as_ref().filter(|e| !e.starts_with("Import failed")) {
         ui.label(RichText::new(error).color(BAD));
     }
 
     // ---- album fields
     section(ui, "Album");
+    let available = ui.available_width();
     egui::Grid::new("album_fields").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
-        let wide = 340.0;
         let narrow = 130.0;
+        let wide = (available - narrow - 250.0).clamp(160.0, 460.0);
         ui.label("Album artist");
         field(ui, &mut ed.meta.albumartist, wide);
         ui.label("Date");
@@ -816,45 +1234,33 @@ fn editor_ui(
         ui.horizontal(|ui| {
             for (i, cover) in ed.covers.iter().enumerate() {
                 ui.vertical(|ui| {
-                    ui.set_width(150.0);
+                    ui.set_width(COVER_TILE);
                     let selected = ed.cover == Some(i);
-                    let clicked = match textures.get(&cover.thumb_url) {
-                        Some(texture) => {
-                            let image = egui::Image::new(texture).fit_to_exact_size(egui::vec2(140.0, 140.0));
-                            ui.add(egui::ImageButton::new(image).selected(selected)).clicked()
-                        }
-                        None => {
-                            let failed = thumbs_failed.contains(&cover.thumb_url);
-                            if !failed {
-                                wanted.push(cover.clone());
-                            }
-                            let text = if failed { "no preview" } else { "loading" };
-                            ui.add_sized([148.0, 148.0], egui::SelectableLabel::new(selected, text)).clicked()
-                        }
-                    };
-                    if clicked {
+                    let texture = textures.get(&cover.thumb_url);
+                    let failed = thumbs_failed.contains(&cover.thumb_url);
+                    if texture.is_none() && !failed {
+                        wanted.push(cover.clone());
+                    }
+                    if cover_tile(ui, texture, if failed { "no preview" } else { "loading" }, selected) {
                         choice = Some(i);
                     }
-                    let caption = if selected {
-                        RichText::new(format!("✔ {}", cover.label)).small().strong().color(GOOD)
-                    } else {
-                        RichText::new(&cover.label).small()
-                    };
-                    ui.add(egui::Label::new(caption).truncate());
+                    cover_caption(ui, &cover.label, selected);
                 });
             }
             ui.vertical(|ui| {
-                ui.set_width(150.0);
-                if ui.add_sized([148.0, 70.0], egui::SelectableLabel::new(ed.cover.is_none(), "No cover")).clicked() {
+                ui.set_width(COVER_TILE);
+                if cover_tile(ui, None, "No cover", ed.cover.is_none()) {
                     choice = None;
                 }
-                if ui.add_sized([148.0, 70.0], egui::Button::new("Choose a file")).clicked() {
-                    actions.push(Action::PickCoverFile);
-                }
+                cover_caption(ui, "Leave the files without a cover", ed.cover.is_none());
             });
         });
+        ui.add_space(10.0); // room for the horizontal scroll bar
     });
     ed.cover = choice;
+    if ui.button("Use an image file from this computer").clicked() {
+        actions.push(Action::PickCoverFile);
+    }
 
     // ---- tracks
     section(ui, "Tracks");
@@ -865,6 +1271,9 @@ fn editor_ui(
         }
     }
     ui.add_space(4.0);
+    // Split the width left over after the number and length columns between title and artist.
+    let flexible = (ui.available_width() - 130.0).clamp(260.0, 900.0);
+    let (title_width, artist_width) = (flexible * 0.6, flexible * 0.4);
     egui::Grid::new("tracks").num_columns(4).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
         for header in ["#", "Title", "Artist", "Length"] {
             ui.label(RichText::new(header).weak());
@@ -872,11 +1281,15 @@ fn editor_ui(
         ui.end_row();
         for track in &mut ed.meta.tracks {
             ui.label(format!("{:02}", track.number));
-            field(ui, &mut track.title, 400.0);
-            field(ui, &mut track.artist, 260.0);
+            let height = ui.spacing().interact_size.y;
+            let hint = format!("Track {}", track.number);
+            ui.add_sized([title_width, height], egui::TextEdit::singleline(&mut track.title).hint_text(hint));
+            field(ui, &mut track.artist, artist_width);
             ui.label(format!("{}:{:02}", track.seconds / 60, track.seconds % 60));
             ui.end_row();
         }
+    });
+
     });
 
     // ---- import
@@ -887,29 +1300,47 @@ fn editor_ui(
         ui.label(RichText::new(format!("File names like: {}", ed.meta.file_name(first))).weak());
     }
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut ed.fetch_lyrics, "Fetch lyrics");
-        match &ed.importing {
-            Some(status) => {
-                ui.spinner();
-                ui.label(status);
+    // An import error is shown right where the import was started.
+    if let Some(error) = ed.error.as_ref().filter(|e| e.starts_with("Import failed")) {
+        ui.label(RichText::new(error).color(BAD));
+    }
+    ui.add_enabled(
+        !importing,
+        egui::Checkbox::new(&mut ed.fetch_lyrics, "Fetch lyrics and add them to the tags"),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| match &ed.importing {
+        Some(status) => {
+            ui.spinner();
+            ui.label(status);
+        }
+        None => {
+            // Wait for the release and the cover choices, so nothing is imported half-loaded.
+            let ready = !ed.loading && !ed.covers_loading && !library.trim().is_empty();
+            let import = egui::Button::new(RichText::new("Import to library").strong().color(Color32::WHITE))
+                .fill(PRIMARY_BUTTON)
+                .min_size(egui::vec2(180.0, 32.0));
+            let hint = if ed.loading || ed.covers_loading {
+                "Still loading the release and its covers"
+            } else {
+                ""
+            };
+            if ui.add_enabled(ready, import).on_disabled_hover_text(hint).clicked() {
+                actions.push(Action::Import);
             }
-            None => {
-                let ready = !ed.loading && !library.trim().is_empty();
-                if ui.add_enabled(ready, egui::Button::new(RichText::new("Import to library").strong())).clicked() {
-                    actions.push(Action::Import);
-                }
+            // The destructive action sits apart from the main one.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ed.confirm_discard {
-                    if ui.button("Really delete this rip").clicked() {
-                        actions.push(Action::Discard);
-                    }
                     if ui.button("Keep it").clicked() {
                         ed.confirm_discard = false;
+                    }
+                    if ui.button(RichText::new("Really delete this rip").color(BAD)).clicked() {
+                        actions.push(Action::Discard);
                     }
                 } else if ui.button("Discard rip").clicked() {
                     ed.confirm_discard = true;
                 }
-            }
+            });
         }
     });
     if library.trim().is_empty() {

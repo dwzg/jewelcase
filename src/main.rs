@@ -19,7 +19,12 @@ fn stage_existing_rip(folder: &str, http: &mb::Http) -> Result<(), String> {
     let cuetools = ripper::find_cuetools(&settings.cuetools_dir)?;
     let rip = ripper::rip_output(std::path::Path::new(folder))?;
     let disc = staging::stage_rip(http, &cuetools, &rip, true, &mut |_, status| println!("{status}"))?;
-    println!("Staged {} ({} tracks, {})", disc.name(), disc.tracks.len(), disc.verification);
+    println!(
+        "Staged {} ({} tracks, {})",
+        disc.name(),
+        disc.tracks.len(),
+        disc.verification
+    );
     println!("Disc ID {} matched {} release(s)", disc.disc_id, disc.candidates.len());
     Ok(())
 }
@@ -33,18 +38,29 @@ fn rip_now(http: &mb::Http) -> Result<(), String> {
         return Err(format!("no audio CD in {drive}"));
     }
     let mut last_percent = -1;
-    let rip = ripper::rip(&cuetools, &drive, &settings.rip_mode, &staging::new_rip_dir(), &mut |fraction, status| {
-        let percent = (fraction * 100.0) as i32;
-        if percent / 10 != last_percent / 10 {
-            println!("Ripping: {status}");
-        }
-        last_percent = percent;
-    })?;
+    let rip = ripper::rip(
+        &cuetools,
+        &drive,
+        &settings.rip_mode,
+        &staging::new_rip_dir(),
+        &mut |fraction, status| {
+            let percent = (fraction * 100.0) as i32;
+            if percent / 10 != last_percent / 10 {
+                println!("Ripping: {status}");
+            }
+            last_percent = percent;
+        },
+    )?;
     if settings.eject {
         ripper::eject(&drive);
     }
     let disc = staging::stage_rip(http, &cuetools, &rip, false, &mut |_, _| {})?;
-    println!("Staged {} ({} tracks, {})", disc.name(), disc.tracks.len(), disc.verification);
+    println!(
+        "Staged {} ({} tracks, {})",
+        disc.name(),
+        disc.tracks.len(),
+        disc.verification
+    );
     println!("Disc ID {} matched {} release(s)", disc.disc_id, disc.candidates.len());
     Ok(())
 }
@@ -67,10 +83,25 @@ fn import_staged(http: &mb::Http) -> Result<(), String> {
             if meta.release_track_count != disc.tracks.len() {
                 return Err("track count differs from MusicBrainz".to_string());
             }
-            let cover = mb::find_covers(http, &release.id, &release.group_id, &release.artist, &release.title, &settings.cover_size)
-                .into_iter()
-                .next();
-            library::import_disc(http, &settings.library, &disc, &meta, cover, settings.fetch_lyrics, &mut |_| {})
+            let cover = mb::find_covers(
+                http,
+                &release.id,
+                &release.group_id,
+                &release.artist,
+                &release.title,
+                &settings.cover_size,
+            )
+            .into_iter()
+            .next();
+            library::import_disc(
+                http,
+                &settings.library,
+                &disc,
+                &meta,
+                cover,
+                settings.fetch_lyrics,
+                &mut |_| {},
+            )
         })();
         match outcome {
             Ok(summary) => println!("{}: {summary}", disc.name()),
@@ -102,6 +133,14 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--drive-status") {
+        let drive = settings::Settings::load().drive_letter();
+        println!(
+            "Drive {drive}: {} audio track(s) on the disc",
+            ripper::audio_track_count(&drive)
+        );
+        return;
+    }
     let rip = args.iter().any(|a| a == "--rip");
     let import = args.iter().any(|a| a == "--import-staged");
     if rip || import {
@@ -116,11 +155,22 @@ fn main() {
         return;
     }
 
+    #[allow(unused_mut)]
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("cd-rip")
+        .with_inner_size([1250.0, 900.0])
+        .with_min_inner_size([900.0, 600.0]);
+    // Debug builds only: CDRIP_TEST_WINDOW="x,y,width,height" places the window, e.g.
+    // off-screen for automated screenshots.
+    #[cfg(debug_assertions)]
+    if let Ok(spec) = std::env::var("CDRIP_TEST_WINDOW") {
+        let n: Vec<f32> = spec.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        if n.len() == 4 {
+            viewport = viewport.with_position([n[0], n[1]]).with_inner_size([n[2], n[3]]);
+        }
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("cd-rip")
-            .with_inner_size([1250.0, 900.0])
-            .with_min_inner_size([900.0, 600.0]),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(

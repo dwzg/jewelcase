@@ -70,7 +70,10 @@ pub fn parse(path: &Path) -> Result<CueDisc, String> {
                 let mut parts = value.split_whitespace();
                 let number = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 current_is_audio = parts.next().is_some_and(|k| k.eq_ignore_ascii_case("AUDIO"));
-                current = Some(CueTrack { number, ..Default::default() });
+                current = Some(CueTrack {
+                    number,
+                    ..Default::default()
+                });
             }
             "REM" if current.is_none() => {
                 if let Some(rest) = value.strip_prefix("DATE") {

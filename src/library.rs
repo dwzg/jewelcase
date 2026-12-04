@@ -72,7 +72,11 @@ impl AlbumMeta {
                 .map(|(i, t)| TrackMeta {
                     number: i as u32 + 1,
                     title: t.title.clone(),
-                    artist: if t.artist.is_empty() { disc.artist.clone() } else { t.artist.clone() },
+                    artist: if t.artist.is_empty() {
+                        disc.artist.clone()
+                    } else {
+                        t.artist.clone()
+                    },
                     isrc: t.isrc.clone(),
                     seconds: t.seconds,
                     file: t.file.clone(),
@@ -88,7 +92,11 @@ impl AlbumMeta {
         let mut meta = AlbumMeta::from_disc(disc);
         let various = release.artist_ids.iter().any(|id| id == VARIOUS_ARTISTS_ID);
         meta.album = release.title.clone();
-        meta.albumartist = if various { "Various Artists".into() } else { release.artist.clone() };
+        meta.albumartist = if various {
+            "Various Artists".into()
+        } else {
+            release.artist.clone()
+        };
         meta.mb_albumartist = meta.albumartist.clone();
         meta.albumartist_sort = release.artist_sort.clone();
         meta.albumartist_ids = release.artist_ids.clone();
@@ -140,12 +148,22 @@ impl AlbumMeta {
     }
 
     pub fn album_dir(&self, library: &str) -> PathBuf {
-        let artist = if self.various { "Various Artists" } else { self.albumartist.as_str() };
-        Path::new(library).join(sanitize(artist, true)).join(sanitize(&self.album, true))
+        let artist = if self.various {
+            "Various Artists"
+        } else {
+            self.albumartist.as_str()
+        };
+        Path::new(library)
+            .join(sanitize(artist, true))
+            .join(sanitize(&self.album, true))
     }
 
     pub fn file_name(&self, track: &TrackMeta) -> String {
-        let disc = if self.disc_total > 1 { format!("{}-", self.disc_number) } else { String::new() };
+        let disc = if self.disc_total > 1 {
+            format!("{}-", self.disc_number)
+        } else {
+            String::new()
+        };
         let name = if self.various {
             format!("{disc}{:02}. {} - {}", track.number, track.artist, track.title)
         } else {
@@ -289,7 +307,9 @@ pub fn import_disc(
             say("Downloading the cover");
             Some(match cover.data {
                 Some(data) => data.as_ref().clone(),
-                None => http.bytes(&cover.full_url).map_err(|e| format!("cover download: {e}"))?,
+                None => http
+                    .bytes(&cover.full_url)
+                    .map_err(|e| format!("cover download: {e}"))?,
             })
         }
         None => None,
@@ -304,7 +324,11 @@ pub fn import_disc(
     }
     let found = lyrics.iter().flatten().count();
     let dir = import(library, disc, meta, cover_data, &lyrics, say)?;
-    let lyrics_note = if fetch_lyrics { format!(", lyrics for {found} of {count} tracks") } else { String::new() };
+    let lyrics_note = if fetch_lyrics {
+        format!(", lyrics for {found} of {count} tracks")
+    } else {
+        String::new()
+    };
     Ok(format!("Imported to {}{lyrics_note}", dir.display()))
 }
 
@@ -354,7 +378,11 @@ pub fn import(
 
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     for (i, (track, target)) in meta.tracks.iter().zip(&targets).enumerate() {
-        progress(&format!("Copying track {} of {} to the library", i + 1, meta.tracks.len()));
+        progress(&format!(
+            "Copying track {} of {} to the library",
+            i + 1,
+            meta.tracks.len()
+        ));
         let source = staged.join(&track.file);
         let size = fs::metadata(&source).map_err(|e| e.to_string())?.len();
         let copied = fs::copy(&source, target).map_err(|e| format!("copying to {}: {e}", target.display()))?;

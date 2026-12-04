@@ -57,6 +57,7 @@ cd-rip --import-staged        import staged discs that MusicBrainz identifies
                               release's front cover; the rest waits for review
 cd-rip --rip --import-staged  both, for fully unattended ripping
 cd-rip --stage-rip <folder>   stage a finished CUETools rip (WAV + cue) from a folder
+cd-rip --drive-status         print how many audio tracks the disc in the drive has
 ```
 
 Release builds have no console window, so these print nothing when started from a
@@ -70,6 +71,18 @@ terminal; use a debug build (`cargo build`) to see the output.
 | Staged discs (ripped, not yet imported) | `%LOCALAPPDATA%\cd-rip\staging` |
 | Rip logs and cue sheets | `%LOCALAPPDATA%\cd-rip\logs` |
 | Rip in progress | `%LOCALAPPDATA%\cd-rip\rips` |
+
+Set the `CDRIP_HOME` environment variable to keep settings and working files in a
+folder of your choice instead (a separate profile, e.g. for testing).
+
+## Checking the GUI
+
+Debug builds (`cargo build`) understand a few `CDRIP_TEST_*` environment variables that
+start the window in a given state and let it save its own screenshot, so every state
+can be checked without clicking through it: `SELECT` (staged disc id), `SCROLL`,
+`SETTINGS`, `BUSY`, `STATUS`, `ERROR`, `EDITOR` (`importing`, `error`, `discard`),
+`WINDOW` (`x,y,width,height`), `SHOT` (png path) and `SHOT_AFTER` (seconds). See
+`apply_test_hooks` in `src/app.rs`. `CDRIP_TRACE=1` logs every web request to stderr.
 
 ## Code layout
 

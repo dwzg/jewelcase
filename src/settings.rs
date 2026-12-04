@@ -39,16 +39,28 @@ impl Default for Settings {
 }
 
 fn env_dir(var: &str) -> PathBuf {
-    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Setting the CDRIP_HOME environment variable keeps settings and working files in
+/// that folder instead (a separate profile, e.g. for testing or a portable setup).
+fn home_override() -> Option<PathBuf> {
+    std::env::var_os("CDRIP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn settings_file() -> PathBuf {
-    env_dir("APPDATA").join("cd-rip").join("settings.json")
+    home_override()
+        .unwrap_or_else(|| env_dir("APPDATA").join("cd-rip"))
+        .join("settings.json")
 }
 
 /// Rips in progress, staged discs and rip logs live here.
 pub fn work_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA").join("cd-rip")
+    home_override().unwrap_or_else(|| env_dir("LOCALAPPDATA").join("cd-rip"))
 }
 
 impl Settings {
