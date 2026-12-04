@@ -68,7 +68,11 @@ impl Http {
 
     fn get_inner(&self, url: &str) -> Result<Option<ureq::Response>, String> {
         let mut last_error = String::new();
-        for attempt in 0..3 {
+        // MusicBrainz answers "503 busy" fairly often when its servers are loaded; it
+        // usually works a few seconds later, so those get more and longer retries.
+        let mut attempts = 3;
+        let mut attempt = 0;
+        while attempt < attempts {
             if url.starts_with(MB) {
                 // MusicBrainz allows one request per second.
                 let mut last = self.last_mb_call.lock().unwrap();
@@ -80,14 +84,23 @@ impl Http {
                 Ok(response) => return Ok(Some(response)),
                 Err(ureq::Error::Status(404, _)) => return Ok(None),
                 Err(ureq::Error::Status(code, _)) => {
-                    last_error = format!("HTTP {code}");
+                    last_error = match code {
+                        429 | 503 => format!("the server is busy right now (HTTP {code})"),
+                        _ => format!("HTTP {code}"),
+                    };
                     if code != 429 && code < 500 {
                         break;
+                    }
+                    if code == 429 || code == 503 {
+                        attempts = 6;
                     }
                 }
                 Err(e) => last_error = e.to_string(),
             }
-            std::thread::sleep(Duration::from_secs(1 + attempt));
+            attempt += 1;
+            if attempt < attempts {
+                std::thread::sleep(Duration::from_secs(2 * attempt));
+            }
         }
         Err(format!("{last_error} ({})", url.split('?').next().unwrap_or(url)))
     }

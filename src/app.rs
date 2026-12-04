@@ -269,6 +269,9 @@ impl App {
                                 .into(),
                         )
                     }
+                    Some("release_error") => {
+                        editor.error = Some("Could not load the release: the server is busy right now (HTTP 503) (https://musicbrainz.org/ws/2/release/53aebdb8)".into())
+                    }
                     Some("discard") => editor.confirm_discard = true,
                     Some("preview") => editor.preview = Some(0),
                     _ => {}
@@ -1428,7 +1431,9 @@ fn editor_ui(
         ui.horizontal_wrapped(|ui| {
             let selected = ed.release_id.as_deref() == Some(&candidate.id);
             let title = format!("{} - {}", candidate.artist, candidate.title);
-            if ui.radio(selected, title).clicked() && !selected {
+            // Clicking the selected release again reloads it if loading it had failed.
+            let loaded = ed.release.as_ref().is_some_and(|r| r.id == candidate.id);
+            if ui.radio(selected, title).clicked() && !(selected && (loaded || ed.loading)) {
                 actions.push(Action::LoadRelease(candidate.id.clone()));
             }
             ui.label(RichText::new(candidate_details(candidate)).weak());
@@ -1480,7 +1485,15 @@ fn editor_ui(
         );
     }
     if let Some(error) = ed.error.as_ref().filter(|e| !e.starts_with("Import failed")) {
-        ui.label(RichText::new(error).color(BAD));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(error).color(BAD));
+            let failed_release = ed.release_id.clone().filter(|_| error.starts_with("Could not load the release"));
+            if let Some(id) = failed_release {
+                if ui.button("Try again").clicked() {
+                    actions.push(Action::LoadRelease(id));
+                }
+            }
+        });
     }
 
     // ---- album fields
