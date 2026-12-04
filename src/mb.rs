@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha1::{Digest, Sha1};
+use std::fs;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -112,15 +115,78 @@ impl Http {
         }
     }
 
-    pub fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
-        let response = self.get(url)?.ok_or_else(|| format!("not found: {url}"))?;
+    /// GET through the disk cache: release details, cover lists and images are kept on
+    /// disk so a restart does not download them again. `refresh` skips the cached copy
+    /// and replaces it. `Ok(None)` means "not found" (which is never cached).
+    fn cached(&self, url: &str, refresh: bool) -> Result<Option<Vec<u8>>, String> {
+        let file = cache_file(url);
+        if !refresh {
+            if let Ok(data) = fs::read(&file) {
+                return Ok(Some(data));
+            }
+        }
+        let Some(response) = self.get(url)? else {
+            return Ok(None);
+        };
         let mut data = Vec::new();
         response
             .into_reader()
             .take(64 * 1024 * 1024)
             .read_to_end(&mut data)
             .map_err(|e| e.to_string())?;
-        Ok(data)
+        // Failing to store the copy only costs a download next time.
+        if let Some(dir) = file.parent() {
+            if fs::create_dir_all(dir).is_ok() {
+                let _ = fs::write(&file, &data);
+            }
+        }
+        Ok(Some(data))
+    }
+
+    pub fn json_cached(&self, url: &str, refresh: bool) -> Result<Option<Value>, String> {
+        let Some(data) = self.cached(url, refresh)? else {
+            return Ok(None);
+        };
+        match serde_json::from_slice(&data) {
+            Ok(value) => Ok(Some(value)),
+            // A damaged cached copy is fetched again once.
+            Err(_) if !refresh => self.json_cached(url, true),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Download a file (cover images); cached, since the content behind these URLs
+    /// does not change.
+    pub fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.cached(url, false)?.ok_or_else(|| format!("not found: {url}"))
+    }
+}
+
+fn cache_dir() -> PathBuf {
+    crate::settings::work_dir().join("cache")
+}
+
+fn cache_file(url: &str) -> PathBuf {
+    let name: String = Sha1::digest(url.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    cache_dir().join(name)
+}
+
+/// Delete cached downloads that are older than a month.
+pub fn prune_cache() {
+    let limit = Duration::from_secs(30 * 24 * 3600);
+    let Ok(entries) = fs::read_dir(cache_dir()) else { return };
+    for entry in entries.flatten() {
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|age| age > limit) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -314,9 +380,11 @@ fn artist_ids(credit: &Value) -> Vec<String> {
         .collect()
 }
 
-pub fn fetch_release(http: &Http, id: &str) -> Result<Release, String> {
+pub fn fetch_release(http: &Http, id: &str, refresh: bool) -> Result<Release, String> {
     let url = format!("{MB}/release/{id}?fmt=json&inc=artist-credits+recordings+labels+release-groups+isrcs+discids");
-    let r = http.json(&url)?.ok_or("release not found on MusicBrainz")?;
+    let r = http
+        .json_cached(&url, refresh)?
+        .ok_or("release not found on MusicBrainz")?;
     let (label, catno) = label_info(&r);
     let group = &r["release-group"];
     let mut release_types: Vec<String> = Vec::new();
@@ -401,9 +469,9 @@ fn https(url: &str) -> String {
     url.replacen("http://", "https://", 1)
 }
 
-fn caa_images(http: &Http, entity: &str, id: &str, size: &str, prefix: &str) -> Vec<Cover> {
+fn caa_images(http: &Http, entity: &str, id: &str, size: &str, prefix: &str, refresh: bool) -> Vec<Cover> {
     let url = format!("https://coverartarchive.org/{entity}/{id}");
-    let Ok(Some(reply)) = http.json(&url) else {
+    let Ok(Some(reply)) = http.json_cached(&url, refresh) else {
         return Vec::new();
     };
     let mut covers: Vec<(bool, Cover)> = list(&reply["images"])
@@ -440,13 +508,21 @@ fn caa_images(http: &Http, entity: &str, id: &str, size: &str, prefix: &str) -> 
 
 /// All cover choices for a release: its own Cover Art Archive images (front first), the
 /// release group's front cover, and iTunes store artwork.
-pub fn find_covers(http: &Http, release_id: &str, group_id: &str, artist: &str, album: &str, size: &str) -> Vec<Cover> {
+pub fn find_covers(
+    http: &Http,
+    release_id: &str,
+    group_id: &str,
+    artist: &str,
+    album: &str,
+    size: &str,
+    refresh: bool,
+) -> Vec<Cover> {
     let mut covers = Vec::new();
     if !release_id.is_empty() {
-        covers.extend(caa_images(http, "release", release_id, size, ""));
+        covers.extend(caa_images(http, "release", release_id, size, "", refresh));
     }
     if !group_id.is_empty() {
-        for cover in caa_images(http, "release-group", group_id, size, "Other edition: ") {
+        for cover in caa_images(http, "release-group", group_id, size, "Other edition: ", refresh) {
             if !covers.iter().any(|c: &Cover| c.full_url == cover.full_url) && cover.label.contains("Front") {
                 covers.push(cover);
             }
@@ -454,7 +530,7 @@ pub fn find_covers(http: &Http, release_id: &str, group_id: &str, artist: &str, 
     }
     let term = urlencode(&format!("{artist} {album}"));
     let url = format!("https://itunes.apple.com/search?entity=album&limit=4&term={term}");
-    if let Ok(Some(reply)) = http.json(&url) {
+    if let Ok(Some(reply)) = http.json_cached(&url, refresh) {
         let pixels = match size {
             "500" => "600",
             "1200" => "1200",

@@ -73,6 +73,11 @@ live example underneath:
 11 gives slightly smaller files but uses a non-standard stream that some hardware
 players refuse.
 
+Release details, cover lists and cover images are cached on disk, so restarting the
+app does not download them again; the release and cover picked for each staged disc
+are remembered too. **Reload** fetches the selected release from MusicBrainz afresh.
+Cached files are deleted after a month.
+
 ## Command line
 
 ```text
@@ -96,6 +101,7 @@ terminal; use a debug build (`cargo build`) to see the output.
 | Staged discs (ripped, not yet imported) | `%LOCALAPPDATA%\cd-rip\staging` |
 | Rip logs and cue sheets | `%LOCALAPPDATA%\cd-rip\logs` |
 | Rip in progress | `%LOCALAPPDATA%\cd-rip\rips` |
+| Cached release details, cover lists and images | `%LOCALAPPDATA%\cd-rip\cache` |
 
 Set the `CDRIP_HOME` environment variable to keep settings and working files in a
 folder of your choice instead (a separate profile, e.g. for testing).

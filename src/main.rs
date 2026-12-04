@@ -80,7 +80,7 @@ fn import_staged(http: &mb::Http) -> Result<(), String> {
             continue;
         }
         let outcome = (|| {
-            let release = mb::fetch_release(http, &exact[0].id)?;
+            let release = mb::fetch_release(http, &exact[0].id, false)?;
             let medium = library::AlbumMeta::matching_medium(&disc, &release);
             let meta = library::AlbumMeta::from_release(&disc, &release, medium);
             if meta.release_track_count != disc.tracks.len() {
@@ -93,6 +93,7 @@ fn import_staged(http: &mb::Http) -> Result<(), String> {
                 &release.artist,
                 &release.title,
                 &settings.cover_size,
+                false,
             )
             .into_iter()
             .next();

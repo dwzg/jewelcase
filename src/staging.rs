@@ -32,6 +32,10 @@ pub struct StagedDisc {
     pub verification: String,
     pub tracks: Vec<StagedTrack>,
     pub candidates: Vec<Candidate>,
+    /// The release picked in the editor (MusicBrainz ID), remembered across restarts.
+    pub chosen_release: String,
+    /// The cover picked in the editor: its image URL, or "none".
+    pub chosen_cover: String,
 }
 
 pub fn staging_dir() -> PathBuf {
@@ -74,7 +78,7 @@ impl StagedDisc {
         format!("{artist} - {album}")
     }
 
-    fn save(&self) -> Result<(), String> {
+    pub fn save(&self) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(self.dir().join("disc.json"), text).map_err(|e| e.to_string())
     }
@@ -141,6 +145,7 @@ pub fn stage_rip(
         verification: ripper::verification_summary(rip.log.as_deref()),
         tracks: Vec::new(),
         candidates,
+        ..Default::default()
     };
     while disc.dir().exists() {
         disc.id.push('_');

@@ -98,6 +98,8 @@ enum Msg {
 /// Things the editor asks the app to do (collected while drawing).
 enum Action {
     LoadRelease(String),
+    /// Fetch the selected release again, ignoring the cached copy.
+    Refresh,
     Find,
     SetMedium(usize),
     PickCoverFile,
@@ -218,6 +220,9 @@ impl App {
                 }
             });
         }
+
+        // Cached downloads older than a month are removed in the background.
+        thread::spawn(mb::prune_cache);
 
         let mut app = App {
             show_settings: settings.library.trim().is_empty(),
@@ -397,7 +402,9 @@ fn spawn_rip(tx: &Sender<Msg>, ctx: &egui::Context, http: &Arc<Http>, settings: 
 }
 
 impl App {
-    fn load_release(&mut self, disc: &str, release_id: String, ctx: &egui::Context) {
+    /// Load a release and its covers; `refresh` fetches them anew instead of using
+    /// the copies cached on disk.
+    fn load_release(&mut self, disc: &str, release_id: String, refresh: bool, ctx: &egui::Context) {
         let Some(editor) = self.editors.get_mut(disc) else {
             return;
         };
@@ -407,7 +414,7 @@ impl App {
         let (tx, ctx, http, disc) = (self.tx.clone(), ctx.clone(), self.http.clone(), disc.to_string());
         let size = self.settings.cover_size.clone();
         thread::spawn(move || {
-            let result = mb::fetch_release(&http, &release_id);
+            let result = mb::fetch_release(&http, &release_id, refresh);
             let found = result
                 .as_ref()
                 .ok()
@@ -422,7 +429,7 @@ impl App {
                 },
             );
             if let Some((group, artist, title)) = found {
-                let covers = mb::find_covers(&http, &release_id, &group, &artist, &title, &size);
+                let covers = mb::find_covers(&http, &release_id, &group, &artist, &title, &size, refresh);
                 worker_send(
                     &tx,
                     &ctx,
@@ -445,7 +452,7 @@ impl App {
             self.settings.cover_size.clone(),
         );
         thread::spawn(move || {
-            let covers = mb::find_covers(&http, "", "", &artist, &album, &size);
+            let covers = mb::find_covers(&http, "", "", &artist, &album, &size, false);
             worker_send(
                 &tx,
                 &ctx,
@@ -586,8 +593,10 @@ impl App {
                 preview: None,
             },
         );
-        match disc.candidates.first() {
-            Some(best) => self.load_release(&id, best.id.clone(), ctx),
+        // The release picked last time, otherwise the best disc ID match.
+        let remembered = Some(disc.chosen_release.clone()).filter(|r| !r.is_empty());
+        match remembered.or(disc.candidates.first().map(|best| best.id.clone())) {
+            Some(release) => self.load_release(&id, release, false, ctx),
             None => self.load_covers_by_name(&disc, ctx),
         }
     }
@@ -626,7 +635,7 @@ impl App {
                 release_id,
                 result,
             } => {
-                let Some(staged) = self.discs.iter().find(|d| d.id == disc) else {
+                let Some(staged) = self.discs.iter_mut().find(|d| d.id == disc) else {
                     return;
                 };
                 let Some(editor) = self.editors.get_mut(&disc) else {
@@ -638,6 +647,13 @@ impl App {
                 editor.loading = false;
                 match result {
                     Ok(release) => {
+                        // Remember the choice for the next start.
+                        if staged.chosen_release != release.id {
+                            staged.chosen_release = release.id.clone();
+                            staged.chosen_cover.clear();
+                            let _ = staged.save();
+                        }
+                        let staged = &*staged;
                         editor.medium = AlbumMeta::matching_medium(staged, &release);
                         editor.meta = AlbumMeta::from_release(staged, &release, editor.medium);
                         let known = staged
@@ -659,6 +675,12 @@ impl App {
                 release_id,
                 covers,
             } => {
+                let remembered = self
+                    .discs
+                    .iter()
+                    .find(|d| d.id == disc)
+                    .map(|d| d.chosen_cover.clone())
+                    .unwrap_or_default();
                 let Some(editor) = self.editors.get_mut(&disc) else {
                     return;
                 };
@@ -681,6 +703,12 @@ impl App {
                             .position(|c| c.data.is_some() && c.thumb_url == url)
                     })
                     .or(if editor.covers.is_empty() { None } else { Some(0) });
+                // The cover picked last time wins over the default (the first one).
+                if remembered == "none" {
+                    editor.cover = None;
+                } else if let Some(index) = editor.covers.iter().position(|c| c.full_url == remembered) {
+                    editor.cover = Some(index);
+                }
                 editor.covers_loading = false;
                 if editor.preview.is_some_and(|i| i >= editor.covers.len()) {
                     editor.preview = None;
@@ -755,14 +783,20 @@ impl App {
 
     fn apply(&mut self, disc: &StagedDisc, action: Action, ctx: &egui::Context) {
         match action {
-            Action::LoadRelease(id) => self.load_release(&disc.id, id, ctx),
+            Action::LoadRelease(id) => self.load_release(&disc.id, id, false, ctx),
+            Action::Refresh => {
+                let current = self.editors.get(&disc.id).and_then(|e| e.release_id.clone());
+                if let Some(id) = current {
+                    self.load_release(&disc.id, id, true, ctx);
+                }
+            }
             Action::Find => {
                 let Some(editor) = self.editors.get(&disc.id) else {
                     return;
                 };
                 let query = editor.query.trim().to_string();
                 match mb::release_id_from(&query) {
-                    Some(id) => self.load_release(&disc.id, id, ctx),
+                    Some(id) => self.load_release(&disc.id, id, false, ctx),
                     None => self.start_search(&disc.id, query, ctx),
                 }
             }
@@ -1064,6 +1098,20 @@ impl App {
                 &self.thumbs_failed,
                 &mut wanted_full,
             );
+            // Remember which cover is picked (covers from local files are not remembered).
+            if !editor.covers_loading && !editor.loading {
+                let picked = match editor.cover.and_then(|i| editor.covers.get(i)) {
+                    None => Some("none".to_string()),
+                    Some(cover) if cover.data.is_none() => Some(cover.full_url.clone()),
+                    Some(_) => None,
+                };
+                if let Some(picked) = picked.filter(|p| *p != disc.chosen_cover) {
+                    if let Some(staged) = self.discs.iter_mut().find(|d| d.id == disc.id) {
+                        staged.chosen_cover = picked;
+                        let _ = staged.save();
+                    }
+                }
+            }
             self.editors.insert(disc.id.clone(), editor);
             for cover in wanted {
                 self.request_thumb(cover, ctx);
@@ -1450,6 +1498,14 @@ fn editor_ui(
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (ui.button("Find").clicked() || enter) && !ed.query.trim().is_empty() {
             actions.push(Action::Find);
+        }
+        if ed.release_id.is_some() && !ed.loading {
+            let reload = ui.button("Reload").on_hover_text(
+                "Release details and covers are kept on this computer after the first load.\nReload fetches the selected release from MusicBrainz again, e.g. after it was corrected there.",
+            );
+            if reload.clicked() {
+                actions.push(Action::Refresh);
+            }
         }
         if ed.searching || ed.loading {
             ui.spinner();
