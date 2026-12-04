@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str = "cd-rip/0.1 (personal CD ripping tool)";
+const USER_AGENT: &str = "jewelcase/0.1 (CD ripping and tagging tool)";
 const MB: &str = "https://musicbrainz.org/ws/2";
 pub const VARIOUS_ARTISTS_ID: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
 
@@ -54,7 +54,7 @@ impl Http {
     fn get(&self, url: &str) -> Result<Option<ureq::Response>, String> {
         let started = Instant::now();
         let result = self.get_inner(url);
-        if std::env::var_os("CDRIP_TRACE").is_some() {
+        if std::env::var_os("JEWELCASE_TRACE").is_some() {
             eprintln!(
                 "{:>6} ms  {}  {}",
                 started.elapsed().as_millis(),

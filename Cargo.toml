@@ -1,7 +1,8 @@
 [package]
-name = "cd-rip"
+name = "jewelcase"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Rip audio CDs, tag them from MusicBrainz and file them into a music library"
 
 [dependencies]

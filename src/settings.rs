@@ -51,23 +51,23 @@ fn env_dir(var: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Setting the CDRIP_HOME environment variable keeps settings and working files in
+/// Setting the JEWELCASE_HOME environment variable keeps settings and working files in
 /// that folder instead (a separate profile, e.g. for testing or a portable setup).
 fn home_override() -> Option<PathBuf> {
-    std::env::var_os("CDRIP_HOME")
+    std::env::var_os("JEWELCASE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
 fn settings_file() -> PathBuf {
     home_override()
-        .unwrap_or_else(|| env_dir("APPDATA").join("cd-rip"))
+        .unwrap_or_else(|| env_dir("APPDATA").join("jewelcase"))
         .join("settings.json")
 }
 
 /// Rips in progress, staged discs and rip logs live here.
 pub fn work_dir() -> PathBuf {
-    home_override().unwrap_or_else(|| env_dir("LOCALAPPDATA").join("cd-rip"))
+    home_override().unwrap_or_else(|| env_dir("LOCALAPPDATA").join("jewelcase"))
 }
 
 impl Settings {

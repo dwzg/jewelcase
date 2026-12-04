@@ -1,4 +1,4 @@
-//! cd-rip: rip audio CDs, tag them from MusicBrainz and file them into a music library.
+//! Jewelcase: rip audio CDs, tag them from MusicBrainz and file them into a music library.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -13,7 +13,7 @@ mod staging;
 
 use eframe::egui;
 
-/// `cd-rip --stage-rip <folder>`: stage an already finished rip (WAV + cue from the
+/// `jewelcase --stage-rip <folder>`: stage an already finished rip (WAV + cue from the
 /// CUETools ripper) without touching the drive. Useful to recover an interrupted run.
 fn stage_existing_rip(folder: &str, http: &mb::Http) -> Result<(), String> {
     let settings = settings::Settings::load();
@@ -32,7 +32,7 @@ fn stage_existing_rip(folder: &str, http: &mb::Http) -> Result<(), String> {
     Ok(())
 }
 
-/// `cd-rip --rip`: rip the disc in the drive and stage it, without opening the window.
+/// `jewelcase --rip`: rip the disc in the drive and stage it, without opening the window.
 fn rip_now(http: &mb::Http) -> Result<(), String> {
     let settings = settings::Settings::load();
     let cuetools = ripper::find_cuetools(&settings.cuetools_dir)?;
@@ -68,7 +68,7 @@ fn rip_now(http: &mb::Http) -> Result<(), String> {
     Ok(())
 }
 
-/// `cd-rip --import-staged`: import every staged disc that MusicBrainz identifies
+/// `jewelcase --import-staged`: import every staged disc that MusicBrainz identifies
 /// unambiguously (exactly one release with this exact disc ID), using that release's
 /// metadata and front cover. Everything else stays staged for review in the GUI.
 fn import_staged(http: &mb::Http) -> Result<(), String> {
@@ -129,7 +129,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--stage-rip") {
         let result = match args.get(i + 1) {
             Some(folder) => stage_existing_rip(folder, &http),
-            None => Err("usage: cd-rip --stage-rip <folder>".into()),
+            None => Err("usage: jewelcase --stage-rip <folder>".into()),
         };
         if let Err(error) = result {
             eprintln!("error: {error}");
@@ -162,13 +162,13 @@ fn main() {
 
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("cd-rip")
+        .with_title("Jewelcase")
         .with_inner_size([1250.0, 900.0])
         .with_min_inner_size([900.0, 600.0]);
-    // Debug builds only: CDRIP_TEST_WINDOW="x,y,width,height" places the window, e.g.
+    // Debug builds only: JEWELCASE_TEST_WINDOW="x,y,width,height" places the window, e.g.
     // off-screen for automated screenshots.
     #[cfg(debug_assertions)]
-    if let Ok(spec) = std::env::var("CDRIP_TEST_WINDOW") {
+    if let Ok(spec) = std::env::var("JEWELCASE_TEST_WINDOW") {
         let n: Vec<f32> = spec.split(',').filter_map(|v| v.trim().parse().ok()).collect();
         if n.len() == 4 {
             viewport = viewport.with_position([n[0], n[1]]).with_inner_size([n[2], n[3]]);
@@ -179,7 +179,7 @@ fn main() {
         ..Default::default()
     };
     let result = eframe::run_native(
-        "cd-rip",
+        "jewelcase",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, http)))),
     );

@@ -1,4 +1,4 @@
-# cd-rip
+# Jewelcase
 
 Rip audio CDs, tag them from MusicBrainz and file them into a music library
 (for example a NAS share). Windows only.
@@ -18,16 +18,16 @@ Ripping runs in the background, so you can review one disc while the next one ri
 
 ```powershell
 git clone <this repo>
-cd cd-rip
+cd jewelcase
 .\setup.ps1
 ```
 
 `setup.ps1` installs CUETools, Rust and the MinGW linker tools with winget if they
-are missing (no admin rights needed) and builds `target\release\cd-rip.exe`.
+are missing (no admin rights needed) and builds `target\release\jewelcase.exe`.
 Start the exe, open **Settings** and set the CD drive and the library folder.
 
 The exe is self-contained: on a machine that already has CUETools you can also
-just copy `cd-rip.exe` over instead of building it.
+just copy `jewelcase.exe` over instead of building it.
 
 ## Use
 
@@ -81,13 +81,13 @@ Cached files are deleted after a month.
 ## Command line
 
 ```text
-cd-rip --rip                  rip the disc in the drive and stage it, no window
-cd-rip --import-staged        import staged discs that MusicBrainz identifies
+jewelcase --rip                  rip the disc in the drive and stage it, no window
+jewelcase --import-staged        import staged discs that MusicBrainz identifies
                               unambiguously (one exact disc ID match), with that
                               release's front cover; the rest waits for review
-cd-rip --rip --import-staged  both, for fully unattended ripping
-cd-rip --stage-rip <folder>   stage a finished CUETools rip (WAV + cue) from a folder
-cd-rip --drive-status         print how many audio tracks the disc in the drive has
+jewelcase --rip --import-staged  both, for fully unattended ripping
+jewelcase --stage-rip <folder>   stage a finished CUETools rip (WAV + cue) from a folder
+jewelcase --drive-status         print how many audio tracks the disc in the drive has
 ```
 
 Release builds have no console window, so these print nothing when started from a
@@ -97,23 +97,28 @@ terminal; use a debug build (`cargo build`) to see the output.
 
 | What | Where |
 | --- | --- |
-| Settings | `%APPDATA%\cd-rip\settings.json` |
-| Staged discs (ripped, not yet imported) | `%LOCALAPPDATA%\cd-rip\staging` |
-| Rip logs and cue sheets | `%LOCALAPPDATA%\cd-rip\logs` |
-| Rip in progress | `%LOCALAPPDATA%\cd-rip\rips` |
-| Cached release details, cover lists and images | `%LOCALAPPDATA%\cd-rip\cache` |
+| Settings | `%APPDATA%\jewelcase\settings.json` |
+| Staged discs (ripped, not yet imported) | `%LOCALAPPDATA%\jewelcase\staging` |
+| Rip logs and cue sheets | `%LOCALAPPDATA%\jewelcase\logs` |
+| Rip in progress | `%LOCALAPPDATA%\jewelcase\rips` |
+| Cached release details, cover lists and images | `%LOCALAPPDATA%\jewelcase\cache` |
 
-Set the `CDRIP_HOME` environment variable to keep settings and working files in a
+Set the `JEWELCASE_HOME` environment variable to keep settings and working files in a
 folder of your choice instead (a separate profile, e.g. for testing).
 
 ## Checking the GUI
 
-Debug builds (`cargo build`) understand a few `CDRIP_TEST_*` environment variables that
+Debug builds (`cargo build`) understand a few `JEWELCASE_TEST_*` environment variables that
 start the window in a given state and let it save its own screenshot, so every state
 can be checked without clicking through it: `SELECT` (staged disc id), `SCROLL`,
 `SETTINGS`, `BUSY`, `STATUS`, `ERROR`, `EDITOR` (`importing`, `error`, `discard`),
 `WINDOW` (`x,y,width,height`), `SHOT` (png path) and `SHOT_AFTER` (seconds). See
-`apply_test_hooks` in `src/app.rs`. `CDRIP_TRACE=1` logs every web request to stderr.
+`apply_test_hooks` in `src/app.rs`. `JEWELCASE_TRACE=1` logs every web request to stderr.
+
+## License
+
+MIT, see `LICENSE`. Jewelcase drives CUETools (GPL) as a separate program and does not
+include it.
 
 ## Code layout
 

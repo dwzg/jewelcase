@@ -1,5 +1,5 @@
 # One-time setup on a new machine: installs what is missing (CUETools, Rust, the
-# MinGW linker tools) with winget and builds cd-rip.exe. Safe to run again to rebuild.
+# MinGW linker tools) with winget and builds jewelcase.exe. Safe to run again to rebuild.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -14,7 +14,7 @@ function Install-WithWinget($id) {
 
 $packages = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages"
 
-# CUETools: the ripper and the FLAC encoder that cd-rip drives.
+# CUETools: the ripper and the FLAC encoder that jewelcase drives.
 if (-not (Get-ChildItem $packages -Directory -Filter 'gchudov.CUETools*' -ErrorAction SilentlyContinue)) {
     Install-WithWinget 'gchudov.CUETools'
 }
@@ -34,11 +34,11 @@ if (-not $mingw) {
 $env:PATH = "$cargoBin;$($mingw.FullName)\mingw64\bin;$env:PATH"
 
 # Build. The toolchain named in rust-toolchain.toml is downloaded automatically.
-Write-Host 'Building cd-rip (the first build takes a few minutes) ...'
+Write-Host 'Building jewelcase (the first build takes a few minutes) ...'
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
-$exe = Join-Path $PSScriptRoot 'target\release\cd-rip.exe'
+$exe = Join-Path $PSScriptRoot 'target\release\jewelcase.exe'
 Write-Host ''
 Write-Host "Done: $exe"
 Write-Host 'Start it, open Settings and set the CD drive and the music library folder.'

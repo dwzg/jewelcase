@@ -263,10 +263,10 @@ impl App {
     #[cfg(debug_assertions)]
     fn apply_test_hooks(&mut self, ctx: &egui::Context) {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        if let Some(id) = var("CDRIP_TEST_SELECT") {
+        if let Some(id) = var("JEWELCASE_TEST_SELECT") {
             self.select(id.clone(), ctx);
             if let Some(editor) = self.editors.get_mut(&id) {
-                match var("CDRIP_TEST_EDITOR").as_deref() {
+                match var("JEWELCASE_TEST_EDITOR").as_deref() {
                     Some("importing") => editor.importing = Some("Fetching lyrics for track 7 of 15".into()),
                     Some("error") => {
                         editor.error = Some(
@@ -283,21 +283,23 @@ impl App {
                 }
             }
         }
-        self.show_settings = var("CDRIP_TEST_SETTINGS").is_some();
-        if let Some(text) = var("CDRIP_TEST_BUSY") {
+        self.show_settings = var("JEWELCASE_TEST_SETTINGS").is_some();
+        if let Some(text) = var("JEWELCASE_TEST_BUSY") {
             self.busy.store(true, Ordering::Relaxed);
             self.rip_progress = 0.42;
             self.rip_status = text;
         }
-        if let Some(text) = var("CDRIP_TEST_STATUS") {
+        if let Some(text) = var("JEWELCASE_TEST_STATUS") {
             self.set_status(text, false);
         }
-        if let Some(text) = var("CDRIP_TEST_ERROR") {
+        if let Some(text) = var("JEWELCASE_TEST_ERROR") {
             self.set_status(text, true);
         }
-        self.test_scroll = var("CDRIP_TEST_SCROLL").and_then(|v| v.parse().ok());
-        if let Some(path) = var("CDRIP_TEST_SHOT") {
-            let seconds: f32 = var("CDRIP_TEST_SHOT_AFTER").and_then(|v| v.parse().ok()).unwrap_or(8.0);
+        self.test_scroll = var("JEWELCASE_TEST_SCROLL").and_then(|v| v.parse().ok());
+        if let Some(path) = var("JEWELCASE_TEST_SHOT") {
+            let seconds: f32 = var("JEWELCASE_TEST_SHOT_AFTER")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8.0);
             self.test_shot = Some((
                 path,
                 std::time::Instant::now() + Duration::from_secs_f32(seconds),
@@ -306,7 +308,7 @@ impl App {
         }
     }
 
-    /// Debug builds only: take the screenshot requested by CDRIP_TEST_SHOT and exit.
+    /// Debug builds only: take the screenshot requested by JEWELCASE_TEST_SHOT and exit.
     #[cfg(debug_assertions)]
     fn run_test_shot(&mut self, ctx: &egui::Context) {
         let Some((path, at, requested)) = &mut self.test_shot else {
@@ -853,7 +855,7 @@ impl App {
             ui.add_space(6.0);
             let busy = self.busy.load(Ordering::Relaxed);
             ui.horizontal(|ui| {
-                ui.heading("cd-rip");
+                ui.heading("Jewelcase");
                 ui.separator();
                 let drive = self.settings.drive_letter();
                 if busy {
