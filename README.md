@@ -1,4 +1,4 @@
-# Jewelcase
+# <img src="assets/icon.png" width="40" align="top" alt=""> Jewelcase
 
 Rip audio CDs, tag them from MusicBrainz and file them into a music library
 (for example a NAS share). Windows only.
@@ -48,6 +48,9 @@ just copy `jewelcase.exe` over instead of building it.
   fields and cover, then click **Import to library**.
 - The magnifier on a cover (or a double click) shows it enlarged, with its size in
   pixels; step through the choices with Previous / Next or the arrow keys.
+- **Import all** (above the list) imports every disc with its selected release and
+  cover in one go; discs without a MusicBrainz release, or whose track count differs,
+  are left for you to review.
 - Nothing in the library is ever overwritten: if a file already exists, the import
   is refused and the rip stays staged.
 

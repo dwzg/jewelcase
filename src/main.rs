@@ -116,6 +116,18 @@ fn import_staged(http: &mb::Http) -> Result<(), String> {
     Ok(())
 }
 
+/// The icon shown in the title bar and the taskbar.
+fn window_icon() -> egui::IconData {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .expect("the embedded icon is a valid PNG")
+        .to_rgba8();
+    egui::IconData {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    }
+}
+
 fn main() {
     let http = match mb::Http::new() {
         Ok(http) => http,
@@ -163,6 +175,7 @@ fn main() {
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Jewelcase")
+        .with_icon(window_icon())
         .with_inner_size([1250.0, 900.0])
         .with_min_inner_size([900.0, 600.0]);
     // Debug builds only: JEWELCASE_TEST_WINDOW="x,y,width,height" places the window, e.g.

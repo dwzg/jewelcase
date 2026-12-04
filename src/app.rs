@@ -107,6 +107,14 @@ enum Action {
     Discard,
 }
 
+/// Running totals of an "Import all".
+#[derive(Default)]
+struct ImportAll {
+    imported: usize,
+    skipped: usize,
+    failed: usize,
+}
+
 /// Editing state for one staged disc.
 struct Editor {
     release_id: Option<String>,
@@ -154,6 +162,10 @@ pub struct App {
     status_is_error: bool,
     /// Debug builds only: fixed scroll position for screenshots (see `apply_test_hooks`).
     test_scroll: Option<f32>,
+    /// Discs still to be handled by a running "Import all".
+    import_queue: Vec<String>,
+    import_all: Option<ImportAll>,
+    confirm_import_all: bool,
     /// Debug builds only: save a screenshot to this file at this time, then exit.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     test_shot: Option<(String, std::time::Instant, bool)>,
@@ -246,6 +258,9 @@ impl App {
             status: String::new(),
             status_is_error: false,
             test_scroll: None,
+            import_queue: Vec::new(),
+            import_all: None,
+            confirm_import_all: false,
             test_shot: None,
         };
         #[cfg(debug_assertions)]
@@ -278,6 +293,7 @@ impl App {
                         editor.error = Some("Could not load the release: the server is busy right now (HTTP 503) (https://musicbrainz.org/ws/2/release/53aebdb8)".into())
                     }
                     Some("discard") => editor.confirm_discard = true,
+                    Some("import_all") => self.confirm_import_all = true,
                     Some("preview") => editor.preview = Some(0),
                     _ => {}
                 }
@@ -296,6 +312,9 @@ impl App {
             self.set_status(text, true);
         }
         self.test_scroll = var("JEWELCASE_TEST_SCROLL").and_then(|v| v.parse().ok());
+        if var("JEWELCASE_TEST_IMPORT_ALL").is_some() {
+            self.start_import_all(ctx);
+        }
         if let Some(path) = var("JEWELCASE_TEST_SHOT") {
             let seconds: f32 = var("JEWELCASE_TEST_SHOT_AFTER")
                 .and_then(|v| v.parse().ok())
@@ -568,14 +587,20 @@ impl App {
 
     fn select(&mut self, id: String, ctx: &egui::Context) {
         self.selected = Some(id.clone());
-        if self.editors.contains_key(&id) {
+        self.ensure_editor(&id, ctx);
+    }
+
+    /// Create the editing state for a disc and start loading its release and covers,
+    /// unless that has happened already.
+    fn ensure_editor(&mut self, id: &str, ctx: &egui::Context) {
+        if self.editors.contains_key(id) {
             return;
         }
         let Some(disc) = self.discs.iter().find(|d| d.id == id).cloned() else {
             return;
         };
         self.editors.insert(
-            id.clone(),
+            id.to_string(),
             Editor {
                 release_id: None,
                 release: None,
@@ -598,8 +623,61 @@ impl App {
         // The release picked last time, otherwise the best disc ID match.
         let remembered = Some(disc.chosen_release.clone()).filter(|r| !r.is_empty());
         match remembered.or(disc.candidates.first().map(|best| best.id.clone())) {
-            Some(release) => self.load_release(&id, release, false, ctx),
+            Some(release) => self.load_release(id, release, false, ctx),
             None => self.load_covers_by_name(&disc, ctx),
+        }
+    }
+
+    /// "Import all": queue every staged disc. Each one is imported the way its editor
+    /// shows it (the remembered or best-matching release and cover, plus any edits).
+    fn start_import_all(&mut self, ctx: &egui::Context) {
+        self.import_queue = self.discs.iter().map(|d| d.id.clone()).collect();
+        self.import_all = Some(ImportAll::default());
+        for id in self.import_queue.clone() {
+            self.ensure_editor(&id, ctx);
+        }
+    }
+
+    /// Work through the "Import all" queue, one disc at a time.
+    fn pump_import_queue(&mut self, ctx: &egui::Context) {
+        if self.import_all.is_none() || self.editors.values().any(|e| e.importing.is_some()) {
+            return;
+        }
+        while let Some(id) = self.import_queue.first().cloned() {
+            let disc = self.discs.iter().find(|d| d.id == id).cloned();
+            let (Some(disc), Some(editor)) = (disc, self.editors.get(&id)) else {
+                self.import_queue.remove(0);
+                continue;
+            };
+            if editor.loading || editor.covers_loading {
+                return; // still loading; try again on the next update
+            }
+            self.import_queue.remove(0);
+            // Discs that need a decision are left for manual review.
+            let needs_review = editor.release.is_none()
+                || editor.meta.release_track_count != disc.tracks.len()
+                || editor.error.is_some();
+            if needs_review {
+                if let Some(run) = &mut self.import_all {
+                    run.skipped += 1;
+                }
+                continue;
+            }
+            self.start_import(&disc, ctx);
+            return;
+        }
+        if let Some(run) = self.import_all.take() {
+            let mut parts = vec![format!("Import all: {} imported", run.imported)];
+            if run.skipped > 0 {
+                parts.push(format!(
+                    "{} left for review (no release, or track count differs)",
+                    run.skipped
+                ));
+            }
+            if run.failed > 0 {
+                parts.push(format!("{} failed", run.failed));
+            }
+            self.set_status(parts.join(", "), run.failed > 0);
         }
     }
 
@@ -769,10 +847,16 @@ impl App {
             }
             Msg::ImportDone { disc, result } => match result {
                 Ok(message) => {
+                    if let Some(run) = &mut self.import_all {
+                        run.imported += 1;
+                    }
                     self.set_status(message, false);
                     self.remove_disc(&disc, ctx);
                 }
                 Err(error) => {
+                    if let Some(run) = &mut self.import_all {
+                        run.failed += 1;
+                    }
                     if let Some(editor) = self.editors.get_mut(&disc) {
                         editor.importing = None;
                         editor.error = Some(format!("Import failed: {error}"));
@@ -907,6 +991,36 @@ impl App {
             ui.add_space(6.0);
             ui.strong(format!("Ripped discs ({})", self.discs.len()));
             ui.label(RichText::new("waiting to be imported").weak().small());
+            ui.add_space(4.0);
+            if self.import_all.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Importing all, {} to go", self.import_queue.len() + 1));
+                });
+                if ui.button("Stop after this one").clicked() {
+                    self.import_queue.clear();
+                }
+            } else if self.confirm_import_all {
+                ui.label(format!("Import all {} discs as they are?", self.discs.len()));
+                ui.horizontal(|ui| {
+                    let yes = egui::Button::new(RichText::new("Import all").strong().color(Color32::WHITE))
+                        .fill(PRIMARY_BUTTON);
+                    if ui.add(yes).clicked() {
+                        self.confirm_import_all = false;
+                        self.start_import_all(ctx);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_import_all = false;
+                    }
+                });
+            } else {
+                let button = ui.add_enabled(self.discs.len() > 1, egui::Button::new("Import all")).on_hover_text(
+                    "Imports every disc with its selected release and cover.\nDiscs without a MusicBrainz release, or whose track count differs, are left for review.",
+                );
+                if button.clicked() {
+                    self.confirm_import_all = true;
+                }
+            }
             ui.separator();
             let mut clicked = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1138,6 +1252,7 @@ impl eframe::App for App {
         self.top_bar(ctx);
         self.disc_list(ctx);
         self.central(ctx);
+        self.pump_import_queue(ctx);
         self.settings_window(ctx);
     }
 }

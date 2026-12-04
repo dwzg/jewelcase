@@ -18,6 +18,9 @@ base64 = "0.22"
 metaflac = "0.2"
 rfd = "0.15"
 
+[build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 opt-level = 2
 strip = true
