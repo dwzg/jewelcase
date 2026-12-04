@@ -9,7 +9,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str = "jewelcase/0.1 (CD ripping and tagging tool)";
+const USER_AGENT: &str = concat!(
+    "jewelcase/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/dwzg/jewelcase)"
+);
 const MB: &str = "https://musicbrainz.org/ws/2";
 pub const VARIOUS_ARTISTS_ID: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
 

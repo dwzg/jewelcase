@@ -99,7 +99,9 @@ pub fn audio_track_count(drive: &str) -> usize {
         return 0;
     }
     toc[4..(returned as usize).min(toc.len())]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .filter(|track| track[2] != LEAD_OUT && track[2] != 0 && track[1] & DATA_TRACK == 0)
         .count()
 }

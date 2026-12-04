@@ -143,7 +143,7 @@ impl AlbumMeta {
         release
             .media
             .iter()
-            .position(|m| m.disc_ids.iter().any(|id| *id == disc.disc_id))
+            .position(|m| m.disc_ids.contains(&disc.disc_id))
             .or_else(|| release.media.iter().position(|m| m.tracks.len() == disc.tracks.len()))
             .unwrap_or(0)
     }
@@ -271,6 +271,7 @@ fn write_tags(
 
 /// The whole import job: download the chosen cover, fetch lyrics, then tag the files and
 /// move them into the library. Returns a one-line summary.
+#[allow(clippy::too_many_arguments)]
 pub fn import_disc(
     http: &Http,
     library: &str,

@@ -14,10 +14,22 @@ Rip audio CDs, tag them from MusicBrainz and file them into a music library
 
 Ripping runs in the background, so you can review one disc while the next one rips.
 
-## Setup on a new machine
+## Install
+
+Download `jewelcase-<version>-windows-x64.zip` from the
+[Releases](https://github.com/dwzg/jewelcase/releases) page, unpack it anywhere and
+start `jewelcase.exe`. It needs [CUETools](http://cue.tools) for the actual ripping:
 
 ```powershell
-git clone <this repo>
+winget install gchudov.CUETools
+```
+
+Then open **Settings** and set the CD drive and the music library folder.
+
+## Build from source
+
+```powershell
+git clone https://github.com/dwzg/jewelcase
 cd jewelcase
 .\setup.ps1
 ```
@@ -114,6 +126,20 @@ can be checked without clicking through it: `SELECT` (staged disc id), `SCROLL`,
 `SETTINGS`, `BUSY`, `STATUS`, `ERROR`, `EDITOR` (`importing`, `error`, `discard`),
 `WINDOW` (`x,y,width,height`), `SHOT` (png path) and `SHOT_AFTER` (seconds). See
 `apply_test_hooks` in `src/app.rs`. `JEWELCASE_TRACE=1` logs every web request to stderr.
+
+## Releasing
+
+CI (`.github/workflows/ci.yml`) checks formatting, lints, tests and the release build on
+every push and pull request. To publish a version, set `version` in `Cargo.toml`, commit,
+and push a matching tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+`.github/workflows/release.yml` then builds the exe and attaches a zip and its SHA-256
+checksum to a new GitHub release.
 
 ## License
 
