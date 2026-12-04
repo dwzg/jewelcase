@@ -34,6 +34,8 @@ just copy `cd-rip.exe` over instead of building it.
 - Insert a disc, click **Rip disc** (or tick *Rip automatically when a disc is inserted*).
 - The disc appears in the list on the left when it is done. Check the release,
   fields and cover, then click **Import to library**.
+- The magnifier on a cover (or a double click) shows it enlarged, with its size in
+  pixels; step through the choices with Previous / Next or the arrow keys.
 - Nothing in the library is ever overwritten: if a file already exists, the import
   is refused and the rip stays staged.
 

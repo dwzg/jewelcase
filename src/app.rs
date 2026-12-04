@@ -72,6 +72,11 @@ enum Msg {
         release_id: String,
         covers: Vec<Cover>,
     },
+    Full {
+        key: String,
+        image: Option<egui::ColorImage>,
+        size: Option<(u32, u32)>,
+    },
     Thumb {
         key: String,
         image: Option<egui::ColorImage>,
@@ -118,6 +123,8 @@ struct Editor {
     fetch_lyrics: bool,
     importing: Option<String>,
     confirm_discard: bool,
+    /// Index of the cover shown enlarged, if any.
+    preview: Option<usize>,
 }
 
 pub struct App {
@@ -139,6 +146,8 @@ pub struct App {
     textures: HashMap<String, egui::TextureHandle>,
     thumbs_requested: HashSet<String>,
     thumbs_failed: HashSet<String>,
+    /// Pixel size of the full-size covers loaded for the enlarged preview.
+    full_sizes: HashMap<String, (u32, u32)>,
     status: String,
     status_is_error: bool,
     /// Debug builds only: fixed scroll position for screenshots (see `apply_test_hooks`).
@@ -228,6 +237,7 @@ impl App {
             textures: HashMap::new(),
             thumbs_requested: HashSet::new(),
             thumbs_failed: HashSet::new(),
+            full_sizes: HashMap::new(),
             status: String::new(),
             status_is_error: false,
             test_scroll: None,
@@ -260,6 +270,7 @@ impl App {
                         )
                     }
                     Some("discard") => editor.confirm_discard = true,
+                    Some("preview") => editor.preview = Some(0),
                     _ => {}
                 }
             }
@@ -465,6 +476,34 @@ impl App {
         });
     }
 
+    /// Load the image that would be embedded, for the enlarged preview.
+    fn request_full(&mut self, cover: Cover, ctx: &egui::Context) {
+        let key = full_key(&cover);
+        if !self.thumbs_requested.insert(key.clone()) {
+            return;
+        }
+        let (tx, ctx, http) = (self.tx.clone(), ctx.clone(), self.http.clone());
+        thread::spawn(move || {
+            let bytes = match &cover.data {
+                Some(data) => Some(data.as_ref().clone()),
+                None => http.bytes(&cover.full_url).ok(),
+            };
+            let decoded = bytes.and_then(|bytes| image::load_from_memory(&bytes).ok());
+            let size = decoded.as_ref().map(|image| (image.width(), image.height()));
+            // Very large scans are scaled down for display only.
+            let image = decoded.map(|image| {
+                let image = if image.width().max(image.height()) > 1600 {
+                    image.thumbnail(1600, 1600)
+                } else {
+                    image
+                };
+                let rgba = image.to_rgba8();
+                egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+            });
+            worker_send(&tx, &ctx, Msg::Full { key, image, size });
+        });
+    }
+
     fn start_search(&mut self, disc: &str, query: String, ctx: &egui::Context) {
         if let Some(editor) = self.editors.get_mut(disc) {
             editor.searching = true;
@@ -541,6 +580,7 @@ impl App {
                 fetch_lyrics: self.settings.fetch_lyrics,
                 importing: None,
                 confirm_discard: false,
+                preview: None,
             },
         );
         match disc.candidates.first() {
@@ -639,7 +679,20 @@ impl App {
                     })
                     .or(if editor.covers.is_empty() { None } else { Some(0) });
                 editor.covers_loading = false;
+                if editor.preview.is_some_and(|i| i >= editor.covers.len()) {
+                    editor.preview = None;
+                }
             }
+            Msg::Full { key, image, size } => match (image, size) {
+                (Some(image), Some(size)) => {
+                    let texture = ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
+                    self.textures.insert(key.clone(), texture);
+                    self.full_sizes.insert(key, size);
+                }
+                _ => {
+                    self.thumbs_failed.insert(key);
+                }
+            },
             Msg::Thumb { key, image } => match image {
                 Some(image) => {
                     let texture = ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
@@ -999,9 +1052,21 @@ impl App {
                     &mut wanted,
                 );
             });
+            let mut wanted_full = Vec::new();
+            cover_preview(
+                ctx,
+                &mut editor,
+                &self.textures,
+                &self.full_sizes,
+                &self.thumbs_failed,
+                &mut wanted_full,
+            );
             self.editors.insert(disc.id.clone(), editor);
             for cover in wanted {
                 self.request_thumb(cover, ctx);
+            }
+            for cover in wanted_full {
+                self.request_full(cover, ctx);
             }
             for action in actions {
                 self.apply(&disc, action, ctx);
@@ -1144,6 +1209,112 @@ fn disc_entry(ui: &mut egui::Ui, disc: &StagedDisc, selected: bool) -> bool {
     response.on_hover_text(disc.name()).clicked()
 }
 
+/// Texture key of the full-size version of a cover.
+fn full_key(cover: &Cover) -> String {
+    format!("full:{}", cover.full_url)
+}
+
+/// The enlarged view of one cover: the image that would be embedded, its size in
+/// pixels, and buttons to step through the choices or pick this one.
+fn cover_preview(
+    ctx: &egui::Context,
+    ed: &mut Editor,
+    textures: &HashMap<String, egui::TextureHandle>,
+    full_sizes: &HashMap<String, (u32, u32)>,
+    failed: &HashSet<String>,
+    wanted: &mut Vec<Cover>,
+) {
+    let Some(index) = ed.preview else { return };
+    let Some(cover) = ed.covers.get(index) else {
+        if !ed.covers_loading {
+            ed.preview = None;
+        }
+        return;
+    };
+    let key = full_key(cover);
+    let count = ed.covers.len();
+    let screen = ctx.screen_rect().size();
+    let room = egui::vec2((screen.x - 90.0).max(200.0), (screen.y - 200.0).max(200.0));
+
+    let mut open = true;
+    let mut show = None;
+    let mut choose = false;
+    egui::Window::new(format!("Cover {} of {count}", index + 1))
+        .id(egui::Id::new("cover_preview"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            match textures.get(&key) {
+                Some(texture) => {
+                    let size = texture.size_vec2();
+                    let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
+                    ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale));
+                }
+                None => {
+                    let side = room.x.min(room.y).min(420.0);
+                    if failed.contains(&key) {
+                        ui.add_sized([side, side], egui::Label::new("This image could not be loaded."));
+                    } else {
+                        wanted.push(cover.clone());
+                        ui.add_sized([side, side], egui::Spinner::new());
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&cover.label).strong());
+                if let Some((width, height)) = full_sizes.get(&key) {
+                    ui.label(RichText::new(format!("{width} \u{00D7} {height} px")).weak());
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(count > 1, egui::Button::new("Previous")).clicked() {
+                    show = Some((index + count - 1) % count);
+                }
+                if ui.add_enabled(count > 1, egui::Button::new("Next")).clicked() {
+                    show = Some((index + 1) % count);
+                }
+                ui.add_space(12.0);
+                let selected = ed.cover == Some(index);
+                let label = if selected {
+                    "\u{2714} This cover is selected"
+                } else {
+                    "Use this cover"
+                };
+                let button =
+                    egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(PRIMARY_BUTTON);
+                if ui.add_enabled(!selected, button).clicked() {
+                    choose = true;
+                }
+                if ui.button("Close").clicked() {
+                    show = Some(usize::MAX);
+                }
+            });
+        });
+
+    let (previous, next, escape) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    if choose {
+        ed.cover = Some(index);
+    }
+    match show {
+        Some(usize::MAX) => ed.preview = None,
+        Some(other) => ed.preview = Some(other),
+        None if !open || escape => ed.preview = None,
+        None if previous && count > 1 => ed.preview = Some((index + count - 1) % count),
+        None if next && count > 1 => ed.preview = Some((index + 1) % count),
+        None => {}
+    }
+}
+
 fn cover_caption(ui: &mut egui::Ui, label: &str, selected: bool) {
     let caption = if selected {
         RichText::new(format!("✔ {label}")).small().strong().color(GOOD)
@@ -1173,8 +1344,13 @@ fn candidate_details(c: &Candidate) -> String {
     details.join("  ·  ")
 }
 
-/// A fixed-size square showing a cover (or a placeholder text). Returns true when clicked.
-fn cover_tile(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>, placeholder: &str, selected: bool) -> bool {
+/// A fixed-size square showing a cover (or a placeholder text).
+fn cover_tile(
+    ui: &mut egui::Ui,
+    texture: Option<&egui::TextureHandle>,
+    placeholder: &str,
+    selected: bool,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(COVER_TILE, COVER_TILE), egui::Sense::click());
     let visuals = ui.visuals();
     ui.painter().rect_filled(rect, 4.0, visuals.extreme_bg_color);
@@ -1204,7 +1380,7 @@ fn cover_tile(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>, placehol
         egui::Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color)
     };
     ui.painter().rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn medium_text(medium: &mb::Medium) -> String {
@@ -1352,6 +1528,7 @@ fn editor_ui(
         });
     }
     let mut choice = ed.cover;
+    let mut enlarge = None;
     egui::ScrollArea::horizontal().id_salt("covers").show(ui, |ui| {
         ui.horizontal(|ui| {
             for (i, cover) in ed.covers.iter().enumerate() {
@@ -1363,15 +1540,29 @@ fn editor_ui(
                     if texture.is_none() && !failed {
                         wanted.push(cover.clone());
                     }
-                    if cover_tile(ui, texture, if failed { "no preview" } else { "loading" }, selected) {
+                    let tile = cover_tile(ui, texture, if failed { "no preview" } else { "loading" }, selected);
+                    if tile.clicked() {
                         choice = Some(i);
+                    }
+                    // Magnifier in the corner (or a double click) opens the large view.
+                    let corner = egui::Rect::from_min_size(
+                        tile.rect.right_top() + egui::vec2(-32.0, 6.0),
+                        egui::vec2(26.0, 26.0),
+                    );
+                    // A child area, so the button floats over the tile without moving the caption.
+                    let zoom = ui
+                        .new_child(egui::UiBuilder::new().max_rect(corner))
+                        .add_sized(corner.size(), egui::Button::new("\u{1F50D}"))
+                        .on_hover_text("Show this cover larger");
+                    if zoom.clicked() || tile.double_clicked() {
+                        enlarge = Some(i);
                     }
                     cover_caption(ui, &cover.label, selected);
                 });
             }
             ui.vertical(|ui| {
                 ui.set_width(COVER_TILE);
-                if cover_tile(ui, None, "No cover", ed.cover.is_none()) {
+                if cover_tile(ui, None, "No cover", ed.cover.is_none()).clicked() {
                     choice = None;
                 }
                 cover_caption(ui, "Leave the files without a cover", ed.cover.is_none());
@@ -1380,6 +1571,9 @@ fn editor_ui(
         ui.add_space(10.0); // room for the horizontal scroll bar
     });
     ed.cover = choice;
+    if enlarge.is_some() {
+        ed.preview = enlarge;
+    }
     if ui.button("Use an image file from this computer").clicked() {
         actions.push(Action::PickCoverFile);
     }
